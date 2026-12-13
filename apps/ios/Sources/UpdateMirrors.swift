@@ -5,7 +5,7 @@ struct UpdateMirror {
     let manifest: ReleaseManifest
     let milliseconds: Double
     var label: String { prefix.isEmpty ? "github.com（直连）" : URL(string: prefix)?.host ?? prefix }
-    var downloadURL: URL { URL(string: "\(prefix)https://github.com/weq-devs/WeQ-Remote/releases/download/v\(manifest.version.text)/\(manifest.filename)")! }
+    var downloadURL: URL { URL(string: "\(prefix)https://github.com/DevvveQ/WeQ-Remote/releases/download/v\(manifest.version.text)/\(manifest.filename)")! }
 }
 
 enum UpdateMirrors {
@@ -23,7 +23,7 @@ enum UpdateMirrors {
                     do {
                         let start = ContinuousClock.now
                         let directory = release.map { "download/\($0.tag_name)" } ?? "latest/download"
-                        let url = URL(string: "\(prefix)https://github.com/weq-devs/WeQ-Remote/releases/\(directory)/SHA256SUMS")!
+                        let url = URL(string: "\(prefix)https://github.com/DevvveQ/WeQ-Remote/releases/\(directory)/SHA256SUMS")!
                         let text: Data
                         if let load { text = try await load(url, false) }
                         else { text = try await read(session, url: url, limit: 65536) }
@@ -71,7 +71,7 @@ enum UpdateMirrors {
         configuration.timeoutIntervalForResource = 10
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let url = URL(string: "https://api.github.com/repos/weq-devs/WeQ-Remote/releases?per_page=100")!
+        let url = URL(string: "https://api.github.com/repos/DevvveQ/WeQ-Remote/releases?per_page=100")!
         let data = try await read(session, url: url, limit: 4 * 1024 * 1024)
         guard let release = try RemoteRelease.select(data, includePrerelease: includePrerelease) else { throw RemoteError.response }
         return release

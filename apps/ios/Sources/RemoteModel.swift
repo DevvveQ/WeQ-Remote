@@ -253,7 +253,7 @@ final class RemoteModel: ObservableObject {
             let ranked = try await UpdateMirrors.resolve(prefixes: prefixes, release: release, sample: !network.dataSaverEnabled)
             guard let best = ranked.first else { throw RemoteError.response }
             let version = best.manifest.version
-            releaseURL = URL(string: "https://github.com/weq-devs/WeQ-Remote/releases/tag/v\(version.text)")
+            releaseURL = URL(string: "https://github.com/DevvveQ/WeQ-Remote/releases/tag/v\(version.text)")
             if version > current { updateDownloads = ranked }
             let result = version > current ? "发现新版本 v\(version.text)\n当前 v\(appVersion) → v\(version.text)" : version == current ? "已是最新版本\n当前 v\(appVersion)" : "当前 v\(appVersion)，最新发布为 v\(version.text)"
             updateMessage = "\(result)\n已自动选择加速站 \(best.label)（已测速）"

@@ -18,7 +18,7 @@ final class UpdateMirrors {
         double speed;
         Candidate(String prefix, ReleaseManifest manifest, long nanos) { this.prefix = prefix; this.manifest = manifest; this.nanos = nanos; }
         String label() { try { return prefix.isEmpty() ? "github.com（直连）" : new URL(prefix).getHost(); } catch (Exception ignored) { return prefix; } }
-        String downloadURL() { return prefix + "https://github.com/weq-devs/WeQ-Remote/releases/download/v" + manifest.version.text + "/" + manifest.filename; }
+        String downloadURL() { return prefix + "https://github.com/DevvveQ/WeQ-Remote/releases/download/v" + manifest.version.text + "/" + manifest.filename; }
     }
     static List<Candidate> resolve(List<String> prefixes) throws Exception {
         return resolve(prefixes, (ReleaseCatalog) null);
@@ -54,7 +54,7 @@ final class UpdateMirrors {
             for (String prefix : prefixes) futures.add(completed.submit(() -> {
                 long started = System.nanoTime();
                 String directory = release == null ? "latest/download" : "download/" + release.tag;
-                byte[] data = fetch.read(prefix + "https://github.com/weq-devs/WeQ-Remote/releases/" + directory + "/SHA256SUMS", false);
+                byte[] data = fetch.read(prefix + "https://github.com/DevvveQ/WeQ-Remote/releases/" + directory + "/SHA256SUMS", false);
                 ReleaseManifest manifest = ReleaseManifest.parse(new String(data, java.nio.charset.StandardCharsets.UTF_8), "android");
                 if (manifest == null) throw new Exception("invalid manifest");
                 if (release != null && manifest.version.compareTo(release.version) != 0) throw new Exception("version mismatch");
@@ -103,7 +103,7 @@ final class UpdateMirrors {
         }
     }
     static String releaseJSON() throws Exception {
-        java.net.HttpURLConnection connection = (java.net.HttpURLConnection) new URL("https://api.github.com/repos/weq-devs/WeQ-Remote/releases?per_page=100").openConnection();
+        java.net.HttpURLConnection connection = (java.net.HttpURLConnection) new URL("https://api.github.com/repos/DevvveQ/WeQ-Remote/releases?per_page=100").openConnection();
         connection.setConnectTimeout(8000); connection.setReadTimeout(8000);
         connection.setRequestProperty("Accept", "application/vnd.github+json");
         connection.setRequestProperty("User-Agent", "WeQRemote");
