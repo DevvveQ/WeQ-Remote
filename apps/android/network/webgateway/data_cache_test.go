@@ -1,6 +1,9 @@
 package webgateway
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDataCacheEvictsLeastRecentlyReadAcrossRecordGroups(t *testing.T) {
@@ -222,5 +227,151 @@ func TestDataCacheReloadAndReplaceOldest(t *testing.T) {
 	write("d", 2048)
 	if cache.bytes != 2560 || len(cache.entries) != 1 || len(cache.oldest) != 1 || cache.oldest[0] != cache.entries[cacheFileName("d")] {
 		t.Fatal("multi-file eviction left stale records")
+	}
+}
+
+func TestGatewayCachesAssetJsonWithGzipAndLongerEmojiFreshness(t *testing.T) {
+	root := t.TempDir()
+	token, secret := strings.Repeat("7", 64), strings.Repeat("8", 64)
+	g, err := Open(token, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.cache = newDataCache(filepath.Join(root, "releases", "test"))
+	defer g.Close()
+
+	const lottiePayload = `{"v":"5.9.0","w":512,"h":512,"layers":[{"ind":1}]}`
+	const plainPayload = `{"v":"5.9.0","w":256,"h":256}`
+	var gzipHits, plainHits, mediaJsonHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_asset/emoji/324/lottie/324.json":
+			gzipHits.Add(1)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-WeQ-Cache-Scope", url.PathEscape("assets"))
+			w.Header().Set("Content-Encoding", "gzip")
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			_, _ = io.WriteString(gz, lottiePayload)
+			_ = gz.Close()
+			_, _ = w.Write(buf.Bytes())
+		case "/_asset/emoji/493/lottie/493.json":
+			plainHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-WeQ-Cache-Scope", url.PathEscape("assets"))
+			_, _ = io.WriteString(w, plainPayload)
+		case "/_media/business.json":
+			mediaJsonHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-WeQ-Cache-Scope", url.PathEscape(`["12345","source-a"]`))
+			_, _ = io.WriteString(w, `{"secret":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	g.AttachRelease(target, upstream.Client().Transport, "")
+
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	fetch := func(path string, acceptGzip bool) (int, string, string) {
+		t.Helper()
+		r, err := http.NewRequest(http.MethodGet, g.origin+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.AddCookie(&http.Cookie{Name: "weq_remote_local", Value: secret})
+		if acceptGzip {
+			r.Header.Set("Accept-Encoding", "gzip")
+		}
+		res, err := client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var body []byte
+		if strings.EqualFold(res.Header.Get("Content-Encoding"), "gzip") {
+			gr, err := gzip.NewReader(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err = io.ReadAll(gr)
+			_ = gr.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			body, err = io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return res.StatusCode, string(body), res.Header.Get("X-WeQ-Data-Cache")
+	}
+
+	gzipPath := "/_asset/emoji/324/lottie/324.json?weqCacheScope=assets"
+	plainPath := "/_asset/emoji/493/lottie/493.json?weqCacheScope=assets"
+	mediaJsonPath := "/_media/business.json?weqCacheScope=" + url.QueryEscape(`["12345","source-a"]`)
+
+	// 1. 首次拉取 gzip 与明文 Lottie JSON，透传并落盘解压原文；第二次在线直接命中本地缓存。
+	code, body, cached := fetch(gzipPath, true)
+	if code != 200 || body != lottiePayload || cached != "" || gzipHits.Load() != 1 {
+		t.Fatalf("first gzip fetch unexpected: code=%d cached=%q hits=%d body=%q", code, cached, gzipHits.Load(), body)
+	}
+	code, body, cached = fetch(gzipPath, true)
+	if code != 200 || body != lottiePayload || cached != "1" || gzipHits.Load() != 1 {
+		t.Fatalf("second gzip fetch should hit cache: code=%d cached=%q hits=%d body=%q", code, cached, gzipHits.Load(), body)
+	}
+	code, body, cached = fetch(plainPath, false)
+	if code != 200 || body != plainPayload || plainHits.Load() != 1 {
+		t.Fatalf("first plain fetch unexpected: code=%d hits=%d body=%q", code, plainHits.Load(), body)
+	}
+	code, body, cached = fetch(plainPath, false)
+	if code != 200 || body != plainPayload || cached != "1" || plainHits.Load() != 1 {
+		t.Fatalf("second plain fetch should hit cache: code=%d cached=%q hits=%d", code, cached, plainHits.Load())
+	}
+
+	// 2. /_media/ 下的 application/json 不得进入媒体缓存。
+	code, _, _ = fetch(mediaJsonPath, false)
+	if code != 200 || mediaJsonHits.Load() != 1 {
+		t.Fatalf("first media json unexpected: code=%d hits=%d", code, mediaJsonHits.Load())
+	}
+	code, _, cached = fetch(mediaJsonPath, false)
+	if code != 200 || cached != "" || mediaJsonHits.Load() != 2 {
+		t.Fatalf("media json must not be cached: code=%d cached=%q hits=%d", code, cached, mediaJsonHits.Load())
+	}
+
+	// 3. 将 /_asset/emoji/ 缓存条目时间拨回 10 分钟前（超过 5m 普通媒体但未超 24h），在线仍应命中本地缓存。
+	u, _ := url.Parse(gzipPath)
+	entryPath := filepath.Join(g.cache.dir, cacheFileName(mediaCacheKey(u)))
+	raw, err := os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hdr cachedDataHeader
+	if err := json.Unmarshal(raw[:512], &hdr); err != nil {
+		t.Fatal(err)
+	}
+	hdr.StoredAt = time.Now().Add(-10 * time.Minute)
+	enc, _ := json.Marshal(hdr)
+	for i := 0; i < 512; i++ {
+		raw[i] = ' '
+	}
+	copy(raw[:512], enc)
+	if err := os.WriteFile(entryPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, body, cached = fetch(gzipPath, true)
+	if code != 200 || body != lottiePayload || cached != "1" || gzipHits.Load() != 1 {
+		t.Fatalf("emoji cache after 10m should still hit locally: code=%d cached=%q hits=%d", code, cached, gzipHits.Load())
+	}
+
+	// 4. 断网后仍可离线回放已解压的 Lottie JSON。
+	g.mu.Lock()
+	g.detachLocked()
+	g.mu.Unlock()
+	code, body, cached = fetch(gzipPath, true)
+	if code != 200 || body != lottiePayload || cached != "1" {
+		t.Fatalf("offline replay failed: code=%d cached=%q body=%q", code, cached, body)
 	}
 }

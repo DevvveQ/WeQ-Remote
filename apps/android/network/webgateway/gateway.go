@@ -427,7 +427,7 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 	if proxy == nil && g.serveCachedMedia(w, r, 0) {
 		return
 	}
-	if proxy != nil && g.serveCachedMedia(w, r, mediaFreshness) {
+	if proxy != nil && g.serveCachedMedia(w, r, mediaCacheFreshness(r.URL)) {
 		return
 	}
 	if proxy != nil {

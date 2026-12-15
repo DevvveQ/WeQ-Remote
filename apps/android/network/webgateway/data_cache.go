@@ -1,6 +1,7 @@
 package webgateway
 
 import (
+	"compress/gzip"
 	"container/heap"
 	"context"
 	"crypto/sha256"
@@ -24,6 +25,14 @@ const dataCacheMiB = 1 << 20
 const defaultDataCacheLimit = 256 * dataCacheMiB
 const maxDataCacheLimit = 4096 * dataCacheMiB
 const mediaFreshness = 5 * time.Minute
+const staticEmojiFreshness = 24 * time.Hour
+
+func mediaCacheFreshness(u *url.URL) time.Duration {
+	if u != nil && strings.HasPrefix(u.Path, "/_asset/emoji/") {
+		return staticEmojiFreshness
+	}
+	return mediaFreshness
+}
 
 type dataCacheEntry struct {
 	name          string
@@ -407,12 +416,18 @@ func mediaCacheKey(u *url.URL) string {
 	return "media:" + u.Path + "?" + q.Encode()
 }
 
-func validCacheMedia(value string) bool {
+func validCacheMedia(path, value string) bool {
 	kind, _, err := mime.ParseMediaType(value)
-	return err == nil && len(kind) <= 100 && (strings.HasPrefix(kind, "image/") ||
+	if err != nil || len(kind) > 100 {
+		return false
+	}
+	if strings.HasPrefix(path, "/_asset/") && kind == "application/json" {
+		return true
+	}
+	return strings.HasPrefix(kind, "image/") ||
 		strings.HasPrefix(kind, "audio/") || strings.HasPrefix(kind, "video/") ||
 		strings.HasPrefix(kind, "font/") || kind == "application/font-woff" ||
-		kind == "application/x-font-ttf" || kind == "application/octet-stream" || kind == "application/pdf")
+		kind == "application/x-font-ttf" || kind == "application/octet-stream" || kind == "application/pdf"
 }
 
 func (c *dataCache) serve(w http.ResponseWriter, r *http.Request) {
@@ -458,7 +473,7 @@ func (c *dataCache) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		key = mediaCacheKey(source)
 		media = r.Header.Get("Content-Type")
-		if r.Method == http.MethodPut && !validCacheMedia(media) {
+		if r.Method == http.MethodPut && !validCacheMedia(source.Path, media) {
 			http.Error(w, "Invalid media", 400)
 			return
 		}
@@ -584,16 +599,71 @@ func (c *dataCache) serveQueries(w http.ResponseWriter, r *http.Request, group s
 type cacheMediaBody struct {
 	io.ReadCloser
 	write              *dataCacheWrite
+	gzipWriter         *io.PipeWriter
+	gzipDone           <-chan bool
 	expected, received int64
+}
+
+func newGzipCacheMediaBody(body io.ReadCloser, write *dataCacheWrite, expected int64) *cacheMediaBody {
+	pr, pw := io.Pipe()
+	done := make(chan bool, 1)
+	go func() {
+		defer close(done)
+		gr, err := gzip.NewReader(pr)
+		if err != nil {
+			_ = pr.Close()
+			done <- false
+			return
+		}
+		_, copyErr := io.Copy(write, gr)
+		closeErr := gr.Close()
+		_ = pr.Close()
+		done <- (copyErr == nil && closeErr == nil)
+	}()
+	return &cacheMediaBody{
+		ReadCloser: body,
+		write:      write,
+		gzipWriter: pw,
+		gzipDone:   done,
+		expected:   expected,
+	}
+}
+
+func (b *cacheMediaBody) finishWrite(complete bool) {
+	if b.write == nil {
+		return
+	}
+	write := b.write
+	b.write = nil
+	if b.gzipWriter != nil {
+		pw := b.gzipWriter
+		b.gzipWriter = nil
+		if complete {
+			_ = pw.Close()
+		} else {
+			_ = pw.CloseWithError(io.ErrUnexpectedEOF)
+		}
+		ok := <-b.gzipDone
+		write.finish(complete && ok)
+		return
+	}
+	write.finish(complete)
 }
 
 func (b *cacheMediaBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if b.write != nil {
 		b.received += int64(n)
-		if _, writeErr := b.write.Write(p[:n]); writeErr != nil || err != nil {
-			b.write.finish(writeErr == nil && err == io.EOF && (b.expected < 0 || b.expected == b.received))
-			b.write = nil
+		var writeErr error
+		if n > 0 {
+			if b.gzipWriter != nil {
+				_, writeErr = b.gzipWriter.Write(p[:n])
+			} else {
+				_, writeErr = b.write.Write(p[:n])
+			}
+		}
+		if writeErr != nil || err != nil {
+			b.finishWrite(writeErr == nil && err == io.EOF && (b.expected < 0 || b.expected == b.received))
 		}
 	}
 	return n, err
@@ -601,8 +671,7 @@ func (b *cacheMediaBody) Read(p []byte) (int, error) {
 
 func (b *cacheMediaBody) Close() error {
 	if b.write != nil {
-		b.write.finish(b.expected >= 0 && b.expected == b.received)
-		b.write = nil
+		b.finishWrite(b.expected >= 0 && b.expected == b.received)
 	}
 	return b.ReadCloser.Close()
 }
@@ -667,9 +736,12 @@ func (c *dataCache) captureMedia(response *http.Response) {
 	header := cachedDataHeader{Type: response.Header.Get("Content-Type")}
 	scope, _ := url.PathUnescape(response.Header.Get("X-WeQ-Cache-Scope"))
 	response.Header.Del("X-WeQ-Cache-Scope")
-	// 只有电脑端确认过账号/来源的资源才落盘。
+	encoding := strings.TrimSpace(response.Header.Get("Content-Encoding"))
+	gzipped := strings.EqualFold(encoding, "gzip")
+	// 只有电脑端确认过账号/来源的资源才落盘；支持对 200 gzip 响应透明解压落盘。
 	if scope != r.URL.Query().Get("weqCacheScope") ||
-		!validCacheMedia(header.Type) || response.Header.Get("Content-Encoding") != "" ||
+		!validCacheMedia(r.URL.Path, header.Type) ||
+		(encoding != "" && (!gzipped || response.StatusCode != http.StatusOK)) ||
 		strings.Contains(strings.ToLower(response.Header.Get("Cache-Control")), "no-store") {
 		return
 	}
@@ -694,8 +766,17 @@ func (c *dataCache) captureMedia(response *http.Response) {
 	if generation == "" {
 		return
 	}
-	if write := c.beginMedia(key, header, response.ContentLength, generation); write != nil {
-		response.Body = &cacheMediaBody{ReadCloser: response.Body, write: write, expected: response.ContentLength}
+	declaredSize := response.ContentLength
+	if gzipped {
+		// 压缩态 Content-Length 不代表解压后落盘大小，交由写入过程按预算流式约束。
+		declaredSize = -1
+	}
+	if write := c.beginMedia(key, header, declaredSize, generation); write != nil {
+		if gzipped {
+			response.Body = newGzipCacheMediaBody(response.Body, write, response.ContentLength)
+		} else {
+			response.Body = &cacheMediaBody{ReadCloser: response.Body, write: write, expected: response.ContentLength}
+		}
 	}
 }
 
