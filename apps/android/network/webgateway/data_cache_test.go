@@ -189,3 +189,38 @@ func TestDataCacheMediaWritesDoNotStarveQueryWrites(t *testing.T) {
 		t.Fatal("business query write failed to commit")
 	}
 }
+
+func TestDataCacheReloadAndReplaceOldest(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "releases", "test")
+	cache := newDataCache(dir)
+	write := func(key string, size int) {
+		t.Helper()
+		w := cache.begin(key, cachedDataHeader{Type: "application/json"}, int64(size), "0")
+		if w == nil {
+			t.Fatal("cannot begin write")
+		}
+		_, err := io.WriteString(w, strings.Repeat("x", size))
+		if !w.finish(err == nil) {
+			t.Fatal("cannot finish write")
+		}
+	}
+	write("a", 512)
+	write("b", 512)
+	write("c", 512)
+	cache = newDataCache(dir)
+	cache.load()
+	cache.limit = 3072
+	oldest := cache.oldest[0].name
+	for _, key := range []string{"a", "b", "c"} {
+		if cacheFileName(key) == oldest {
+			write(key, 1536)
+		}
+	}
+	if cache.entries[oldest] == nil || cache.bytes != 3072 || len(cache.oldest) != 2 {
+		t.Fatal("replacement evicted its own record or duplicated the index")
+	}
+	write("d", 2048)
+	if cache.bytes != 2560 || len(cache.entries) != 1 || len(cache.oldest) != 1 || cache.oldest[0] != cache.entries[cacheFileName("d")] {
+		t.Fatal("multi-file eviction left stale records")
+	}
+}

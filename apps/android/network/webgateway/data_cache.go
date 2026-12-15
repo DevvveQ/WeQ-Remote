@@ -1,6 +1,7 @@
 package webgateway
 
 import (
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -11,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +29,34 @@ type dataCacheEntry struct {
 	name          string
 	size          int64
 	used, touched time.Time
+	index         int
+}
+
+// 读命中和写入都在缓存锁内调整同一份索引，写满后只处理需要腾出的条目。
+type evictionQueue []*dataCacheEntry
+
+func (q evictionQueue) Len() int { return len(q) }
+func (q evictionQueue) Less(i, j int) bool {
+	if q[i].used.Equal(q[j].used) {
+		return q[i].name < q[j].name
+	}
+	return q[i].used.Before(q[j].used)
+}
+func (q evictionQueue) Swap(i, j int) {
+	q[i], q[j] = q[j], q[i]
+	q[i].index, q[j].index = i, j
+}
+func (q *evictionQueue) Push(value any) {
+	entry := value.(*dataCacheEntry)
+	entry.index = len(*q)
+	*q = append(*q, entry)
+}
+func (q *evictionQueue) Pop() any {
+	last := len(*q) - 1
+	entry := (*q)[last]
+	(*q)[last] = nil
+	*q = (*q)[:last]
+	return entry
 }
 
 // 业务数据按电脑授权共用一个预算，网页代码有自己的目录与版本指针。
@@ -36,7 +64,8 @@ type dataCache struct {
 	dir          string
 	settings     string
 	mu           sync.Mutex
-	entries      map[string]dataCacheEntry
+	entries      map[string]*dataCacheEntry
+	oldest       evictionQueue
 	bytes, limit int64
 	generation   uint64
 	queryWrites  chan struct{}
@@ -63,7 +92,7 @@ func (c *dataCache) load() {
 	if c.entries != nil {
 		return
 	}
-	c.entries = make(map[string]dataCacheEntry)
+	c.entries = make(map[string]*dataCacheEntry)
 	c.limit = defaultDataCacheLimit
 	if raw, err := os.ReadFile(filepath.Join(c.settings, "limit")); err == nil {
 		if limit, err := strconv.ParseInt(string(raw), 10, 64); err == nil && validDataCacheLimit(limit) {
@@ -82,10 +111,13 @@ func (c *dataCache) load() {
 			continue
 		}
 		if info, err := file.Info(); err == nil && info.Mode().IsRegular() {
-			c.entries[name] = dataCacheEntry{name, info.Size(), info.ModTime(), info.ModTime()}
+			entry := &dataCacheEntry{name: name, size: info.Size(), used: info.ModTime(), touched: info.ModTime()}
+			c.entries[name] = entry
+			c.oldest.Push(entry)
 			c.bytes += info.Size()
 		}
 	}
+	heap.Init(&c.oldest)
 	_ = c.trim(c.limit, "")
 }
 
@@ -93,10 +125,11 @@ func validDataCacheLimit(value int64) bool {
 	return value >= 16*dataCacheMiB && value <= maxDataCacheLimit && value%dataCacheMiB == 0
 }
 
-func (c *dataCache) remove(entry dataCacheEntry) error {
+func (c *dataCache) remove(entry *dataCacheEntry) error {
 	if err := os.Remove(filepath.Join(c.dir, entry.name)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	heap.Remove(&c.oldest, entry.index)
 	delete(c.entries, entry.name)
 	c.bytes -= entry.size
 	return nil
@@ -106,22 +139,13 @@ func (c *dataCache) trim(target int64, except string) error {
 	if c.bytes <= target {
 		return nil
 	}
-	oldest := make([]dataCacheEntry, 0, len(c.entries))
-	for _, entry := range c.entries {
-		if entry.name != except {
-			oldest = append(oldest, entry)
-		}
+	// 覆盖写入成功之前，旧文件仍然有效。
+	if previous := c.entries[except]; previous != nil {
+		heap.Remove(&c.oldest, previous.index)
+		defer heap.Push(&c.oldest, previous)
 	}
-	sort.Slice(oldest, func(i, j int) bool {
-		if oldest[i].used.Equal(oldest[j].used) {
-			return oldest[i].name < oldest[j].name
-		}
-		return oldest[i].used.Before(oldest[j].used)
-	})
-	for _, entry := range oldest {
-		if c.bytes <= target {
-			break
-		}
+	for c.bytes > target && len(c.oldest) > 0 {
+		entry := c.oldest[0]
 		if err := c.remove(entry); err != nil {
 			return err
 		}
@@ -219,7 +243,7 @@ func (c *dataCache) openEntry(name string, maxAge time.Duration) (*os.File, cach
 		touch = file.Name()
 	}
 	entry.used = now
-	c.entries[name] = entry
+	heap.Fix(&c.oldest, entry.index)
 	return file, header, entry.size - int64(len(prefix)), touch, now
 }
 
@@ -312,15 +336,27 @@ func (w *dataCacheWrite) finish(complete bool) bool {
 	if w.generation != c.generation || w.size > c.limit {
 		return false
 	}
-	previous := c.entries[w.name]
-	if c.trim(c.limit-w.size+previous.size, w.name) != nil {
+	entry := c.entries[w.name]
+	var previousSize int64
+	if entry != nil {
+		previousSize = entry.size
+	}
+	if c.trim(c.limit-w.size+previousSize, w.name) != nil {
 		return false
 	}
 	if os.Rename(w.file.Name(), filepath.Join(c.dir, w.name)) != nil {
 		return false
 	}
-	c.entries[w.name] = dataCacheEntry{w.name, w.size, time.Now(), time.Now()}
-	c.bytes += w.size - previous.size
+	now := time.Now()
+	if entry == nil {
+		entry = &dataCacheEntry{name: w.name, size: w.size, used: now, touched: now}
+		c.entries[w.name] = entry
+		heap.Push(&c.oldest, entry)
+	} else {
+		entry.size, entry.used, entry.touched = w.size, now, now
+		heap.Fix(&c.oldest, entry.index)
+	}
+	c.bytes += w.size - previousSize
 	return true
 }
 
