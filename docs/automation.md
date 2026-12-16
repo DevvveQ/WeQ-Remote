@@ -29,6 +29,6 @@ gh workflow run release.yml --ref '<版本标签>'
 
 [Release 工作流](../.github/workflows/release.yml)要求标签对应的 CI 与两端构建成功。发布任务仅取同一运行及重试轮次的产物。[校验脚本](../scripts/release_assets.py)核对干净源码提交、实际版本与 SHA-256，并检查 IPA 身份及真机二进制。iOS Beta 的数字系统版本与 `WeQReleaseVersion` 分别校验。
 
-发布附普通 APK、未签名 IPA、两份来源记录和 `SHA256SUMS`。Beta 标签作为 Pre-release 发布，保留 Latest 正式版。已有 Release 和附件不覆盖。设备签名与真机验收按平台说明执行。
+发布附普通 APK、未签名 IPA、两份来源记录和 `SHA256SUMS`。Beta 标签作为 Pre-release 发布，保留 Latest 正式版。已有 Release 和附件不覆盖。正式版公开成功后，如已配置组织或仓库级 `QQ_APPID`、`QQ_SECRET`、`QQ_GROUP_OPENID`，`qq-notify` 会向 QQ 群发送版本说明、下载按钮以及 APK 与未签名 IPA 附件。设备签名与真机验收按平台说明执行。
 
 工作流依赖以完整提交 SHA 固定，由 [Dependabot](../.github/dependabot.yml)向 `dev` 提议更新。CI 和构建使用 `contents: read`，发布任务单独获得 `contents: write` 与 `actions: read`。

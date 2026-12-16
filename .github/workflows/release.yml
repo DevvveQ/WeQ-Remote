@@ -18,17 +18,25 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Require an existing version tag and release notes
+        id: check
         env:
           REF_TYPE: ${{ github.ref_type }}
           TAG: ${{ github.ref_name }}
         run: |
           test "$REF_TYPE" = tag
-          python3 scripts/release_assets.py check-tag "$TAG"
+          version="$(python3 scripts/release_assets.py check-tag "$TAG")"
+          if [[ "$version" =~ b[1-9][0-9]*$ ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
   ci:
     needs: validate
@@ -74,3 +82,104 @@ jobs:
             options+=(--prerelease --latest=false)
           fi
           gh release create "$TAG" "$RUNNER_TEMP/release-assets/"* --verify-tag --title "WeQ Remote $version" --notes-file "docs/releases/$version.md" "${options[@]}"
+
+  qq-notify:
+    needs: [validate, publish]
+    if: ${{ needs.validate.outputs.is_prerelease == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check QQ notification secrets
+        id: check_secrets
+        env:
+          QQ_APPID: ${{ secrets.QQ_APPID }}
+          QQ_SECRET: ${{ secrets.QQ_SECRET }}
+          QQ_GROUP_OPENID: ${{ secrets.QQ_GROUP_OPENID }}
+        run: |
+          if [ -n "$QQ_APPID" ] && [ -n "$QQ_SECRET" ] && [ -n "$QQ_GROUP_OPENID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::跳过 QQ 群通知：未配置 QQ_APPID / QQ_SECRET / QQ_GROUP_OPENID。"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.check_secrets.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Download published APK and IPA
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$dir"
+          gh release download "$TAG" \
+            --pattern "weq-remote-${ver}-android-arm64.apk" \
+            --pattern "weq-remote-${ver}-ios-arm64-unsigned.ipa" \
+            --dir "$dir"
+          ls -lh "$dir"
+
+      - name: Prepare message, keyboard and attachments
+        id: prep
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          apk_name="weq-remote-${ver}-android-arm64.apk"
+          ipa_name="weq-remote-${ver}-ios-arm64-unsigned.ipa"
+          apk_path="$RUNNER_TEMP/release-assets/${apk_name}"
+          ipa_path="$RUNNER_TEMP/release-assets/${ipa_name}"
+          test -f "$apk_path"
+          test -f "$ipa_path"
+
+          base_url="https://github.com/${GH_REPO}/releases/download/${TAG}"
+          page_url="https://github.com/${GH_REPO}/releases/tag/${TAG}"
+          body="$(sed '1{/^# /d;}' "docs/releases/${ver}.md" | sed '/./,$!d')"
+
+          {
+            echo "## WeQ Remote ${ver} 发布"
+            echo ""
+            printf '%s\n' "$body"
+            echo ""
+            echo "---"
+            echo ""
+            echo "下方按钮可直接下载对应安装包，完整产物与校验信息见 [Release 页面](${page_url})。"
+          } > "$RUNNER_TEMP/message.md"
+
+          {
+            echo 'message<<MSG_EOF'
+            cat "$RUNNER_TEMP/message.md"
+            echo 'MSG_EOF'
+            echo 'keyboard<<KB_EOF'
+            echo "Android APK=${base_url}/${apk_name}, iOS 未签名 IPA=${base_url}/${ipa_name}"
+            echo 'KB_EOF'
+            echo 'file_path<<FP_EOF'
+            echo "$apk_path"
+            echo "$ipa_path"
+            echo 'FP_EOF'
+            echo 'file_name<<FN_EOF'
+            echo "$apk_name"
+            echo "$ipa_name"
+            echo 'FN_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Send QQ notification
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
+        with:
+          appid: ${{ secrets.QQ_APPID }}
+          secret: ${{ secrets.QQ_SECRET }}
+          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
+          message: ${{ steps.prep.outputs.message }}
+          keyboard: ${{ steps.prep.outputs.keyboard }}
+          file_path: ${{ steps.prep.outputs.file_path }}
+          file_type: file
+          file_name: ${{ steps.prep.outputs.file_name }}
