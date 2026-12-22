@@ -127,7 +127,7 @@ jobs:
             --dir "$dir"
           ls -lh "$dir"
 
-      - name: Prepare message, keyboard and attachments
+      - name: Prepare message and keyboard
         id: prep
         if: steps.check_secrets.outputs.configured == 'true'
         run: |
@@ -154,21 +154,36 @@ jobs:
             echo "下方按钮可直接下载对应安装包，完整产物与校验信息见 [Release 页面](${page_url})。"
           } > "$RUNNER_TEMP/message.md"
 
+          keyboard="$(python3 -c '
+          import json, sys
+          base_url, apk_name, ipa_name = sys.argv[1:4]
+          def btn(bid, label, url):
+              return {
+                  "id": bid,
+                  "render_data": {"label": label, "visited_label": label, "style": 1},
+                  "action": {"type": 0, "permission": {"type": 2}, "data": url},
+              }
+          print(json.dumps({
+              "content": {
+                  "rows": [{
+                      "buttons": [
+                          btn("android_apk", "Android", f"{base_url}/{apk_name}"),
+                          btn("ios_unsigned_ipa", "iOS未签名", f"{base_url}/{ipa_name}"),
+                      ]
+                  }]
+              }
+          }, ensure_ascii=False, separators=(",", ":")))
+          ' "$base_url" "$apk_name" "$ipa_name")"
+
+          msg_delim="MSG_EOF_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+          kb_delim="KB_EOF_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
           {
-            echo 'message<<MSG_EOF'
+            echo "message<<${msg_delim}"
             cat "$RUNNER_TEMP/message.md"
-            echo 'MSG_EOF'
-            echo 'keyboard<<KB_EOF'
-            echo "Android APK=${base_url}/${apk_name}, iOS 未签名 IPA=${base_url}/${ipa_name}"
-            echo 'KB_EOF'
-            echo 'file_path<<FP_EOF'
-            echo "$apk_path"
-            echo "$ipa_path"
-            echo 'FP_EOF'
-            echo 'file_name<<FN_EOF'
-            echo "$apk_name"
-            echo "$ipa_name"
-            echo 'FN_EOF'
+            echo "$msg_delim"
+            echo "keyboard<<${kb_delim}"
+            printf '%s\n' "$keyboard"
+            echo "$kb_delim"
           } >> "$GITHUB_OUTPUT"
 
       - name: Send QQ notification
@@ -180,6 +195,20 @@ jobs:
           group_openid: ${{ secrets.QQ_GROUP_OPENID }}
           message: ${{ steps.prep.outputs.message }}
           keyboard: ${{ steps.prep.outputs.keyboard }}
-          file_path: ${{ steps.prep.outputs.file_path }}
-          file_type: file
-          file_name: ${{ steps.prep.outputs.file_name }}
+
+      - name: Pack and upload APK and IPA zips via chunked QQ upload
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          QQ_APPID: ${{ secrets.QQ_APPID }}
+          QQ_SECRET: ${{ secrets.QQ_SECRET }}
+          QQ_GROUP_OPENID: ${{ secrets.QQ_GROUP_OPENID }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          dir="$RUNNER_TEMP/release-assets"
+          apk_zip="${dir}/weq-remote-${ver}-android-arm64.apk.zip"
+          ipa_zip="${dir}/weq-remote-${ver}-ios-arm64-unsigned.ipa.zip"
+          zip -j -0 -q "$apk_zip" "${dir}/weq-remote-${ver}-android-arm64.apk"
+          zip -j -0 -q "$ipa_zip" "${dir}/weq-remote-${ver}-ios-arm64-unsigned.ipa"
+          ls -lh "$apk_zip" "$ipa_zip"
+          node scripts/qq_upload_files.mjs "$apk_zip" "$ipa_zip"
