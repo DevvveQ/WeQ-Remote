@@ -29,10 +29,55 @@ final class ConnectionStore {
         return generator.generateKey();
     }
     static JSONObject computer(String endpoint, String token, String fingerprint, String routes, boolean allowsEmbedded, String enrollment) throws Exception {
+        return computer(endpoint, token, fingerprint, routes, allowsEmbedded, enrollment, null);
+    }
+
+    static JSONObject computer(String endpoint, String token, String fingerprint, String routes, boolean allowsEmbedded, String enrollment, String preferredEndpoint) throws Exception {
         JSONObject data = new JSONObject().put("endpoint", endpoint).put("token", token).put("fingerprint", fingerprint)
             .put("allowsEmbedded", allowsEmbedded).put("enrollment", validEnrollment(enrollment));
         if (routes != null) data.put("endpoints", new JSONArray(routes));
+        if (preferredEndpoint != null && !preferredEndpoint.isEmpty()) data.put("preferredEndpoint", preferredEndpoint);
         return data;
+    }
+
+    static boolean allowsEmbedded(JSONObject computer) {
+        if (computer == null) return false;
+        if (computer.has("allowsEmbedded")) return computer.optBoolean("allowsEmbedded", false);
+        JSONArray routes = computer.optJSONArray("endpoints");
+        if (routes != null) {
+            for (int i = 0; i < routes.length(); i++) {
+                if (routes.optString(i).startsWith("http://")) return true;
+            }
+            return false;
+        }
+        return computer.optString("endpoint").startsWith("http://");
+    }
+
+    static String validPreferredEndpoint(JSONObject computer) {
+        if (computer == null) return null;
+        String value = computer.optString("preferredEndpoint", "");
+        if (value.isEmpty()) return null;
+        if (Invitation.isDirectEndpoint(value)) return value;
+        if (Invitation.isTailnetEndpoint(value) && allowsEmbedded(computer)) return value;
+        return null;
+    }
+
+    static List<String> availableEndpoints(JSONObject computer) {
+        ArrayList<String> list = new ArrayList<>();
+        if (computer == null) return list;
+        boolean embedded = allowsEmbedded(computer);
+        JSONArray routes = computer.optJSONArray("endpoints");
+        if (routes != null && routes.length() > 0) {
+            for (int i = 0; i < routes.length(); i++) {
+                String item = routes.optString(i, "");
+                if (item.isEmpty() || (!embedded && item.startsWith("http://")) || list.contains(item)) continue;
+                list.add(item);
+            }
+        } else {
+            String primary = computer.optString("endpoint", "");
+            if (!primary.isEmpty() && (embedded || !primary.startsWith("http://"))) list.add(primary);
+        }
+        return list;
     }
 
     static String validEnrollment(String name) { return name != null && name.matches("enrolled-[a-f0-9]{64}") ? name : null; }

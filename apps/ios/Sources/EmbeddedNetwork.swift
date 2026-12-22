@@ -60,6 +60,23 @@ final class EmbeddedNetwork: ObservableObject {
         stateName = state
     }
 
+    func hasRunningNode(for state: String?) -> Bool {
+        connected && apiBase != nil && stateName == state
+    }
+
+    func removeEnrollmentState(_ state: String) {
+        guard state != stateName,
+              state.range(of: "\\AWeQRemoteNetwork-Enrolled-[a-f0-9]{64}\\z", options: .regularExpression) != nil else { return }
+        let pendingClose = closing
+        Task.detached(priority: .utility) {
+            await pendingClose?.value
+            guard let directory = try? FileManager.default.url(for: .applicationSupportDirectory,
+                in: .userDomainMask, appropriateFor: nil, create: false)
+                .appendingPathComponent(state, isDirectory: true) else { return }
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
     static var integrationControl: String? {
         #if DEBUG && targetEnvironment(simulator)
         guard ProcessInfo.processInfo.arguments.contains("--remote-ts-integration-test"),

@@ -130,6 +130,32 @@ struct DeviceCredential {
     }
 }
 
+enum RemoteRouteKind: String, Equatable {
+    case lan = "局域网"
+    case systemTailscale = "系统 Tailscale"
+    case embeddedTailscale = "内嵌 Tailscale"
+
+    static func classify(_ url: URL) -> Self {
+        if url.scheme == "http" { return .embeddedTailscale }
+        if let host = url.host, host.hasPrefix("100.") {
+            let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+            if parts.count == 4, let second = Int(parts[1]), (64...127).contains(second) {
+                return .systemTailscale
+            }
+        }
+        return .lan
+    }
+}
+
+func routeProbeErrorMessage(_ error: Error) -> String {
+    if case RemoteError.certificate = error { return "证书不匹配" }
+    if case RemoteError.unauthorized = error { return "未授权" }
+    if case RemoteError.response = error { return "响应不兼容" }
+    if case RemoteError.http(let code) = error { return "HTTP \(code)" }
+    if let url = error as? URLError, url.code == .timedOut { return "超时" }
+    return "不可达"
+}
+
 struct SavedConnection: Codable, Identifiable {
     let endpoint: URL
     let token: String
@@ -139,29 +165,50 @@ struct SavedConnection: Codable, Identifiable {
     let allowsEmbedded: Bool?
     let enrollmentState: String?
     var name: String?
+    var preferredEndpoint: URL?
     var id: String { token }
     var label: String { name ?? address }
     var address: String { endpoint.host.map { host in endpoint.port.map { "\(host):\($0)" } ?? host } ?? endpoint.absoluteString }
     var canUseEmbedded: Bool {
         allowsEmbedded ?? (endpoints ?? [endpoint]).contains(where: PairingInvitation.isTailnetEndpoint)
     }
+    var availableEndpoints: [URL] {
+        var result: [URL] = []
+        for candidate in (endpoints ?? [endpoint]) where canUseEmbedded || candidate.scheme == "https" {
+            if !result.contains(candidate) { result.append(candidate) }
+        }
+        return result
+    }
+    var validPreferredEndpoint: URL? {
+        guard let preferredEndpoint else { return nil }
+        if PairingInvitation.isDirectEndpoint(preferredEndpoint) { return preferredEndpoint }
+        if PairingInvitation.isTailnetEndpoint(preferredEndpoint) && canUseEmbedded { return preferredEndpoint }
+        return nil
+    }
+    var connectionTargets: [URL] {
+        if let preferred = validPreferredEndpoint { return [preferred] }
+        return availableEndpoints
+    }
 
     init(endpoint: URL, token: String, fingerprint: String?, endpoints: [URL]? = nil,
-         routeFingerprint: String? = nil, allowsEmbedded: Bool? = nil, enrollmentState: String? = nil, name: String? = nil) {
+         routeFingerprint: String? = nil, allowsEmbedded: Bool? = nil, enrollmentState: String? = nil,
+         name: String? = nil, preferredEndpoint: URL? = nil) {
         self.endpoint = endpoint; self.token = token; self.fingerprint = fingerprint
         self.endpoints = endpoints; self.routeFingerprint = routeFingerprint
         self.allowsEmbedded = allowsEmbedded
         self.enrollmentState = enrollmentState
         self.name = name
+        self.preferredEndpoint = preferredEndpoint
     }
 
     func updatingRoutes(from invitation: PairingInvitation, selected endpoint: URL, enrollmentState: String? = nil) throws -> SavedConnection {
         guard invitation.endpoints.contains(endpoint) else { throw RemoteError.invitation }
+        let keptPreferred = preferredEndpoint.flatMap { invitation.endpoints.contains($0) ? $0 : nil }
         let updated = SavedConnection(endpoint: endpoint, token: token,
                                       fingerprint: endpoint.scheme == "https" ? invitation.fingerprint : nil,
                                       endpoints: invitation.isMultiRoute ? invitation.endpoints : nil,
                                       routeFingerprint: invitation.isMultiRoute ? invitation.fingerprint : nil,
-                                      enrollmentState: enrollmentState, name: name)
+                                      enrollmentState: enrollmentState, name: name, preferredEndpoint: keptPreferred)
         try updated.validate()
         return updated
     }
@@ -176,6 +223,10 @@ struct SavedConnection: Codable, Identifiable {
                   routeFingerprint?.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil,
                   fingerprint == (endpoint.scheme == "https" ? routeFingerprint : nil) else { throw RemoteError.credential }
         } else if routeFingerprint != nil { throw RemoteError.credential }
+        if let preferredEndpoint,
+           !(PairingInvitation.isDirectEndpoint(preferredEndpoint) || (PairingInvitation.isTailnetEndpoint(preferredEndpoint) && canUseEmbedded)) {
+            throw RemoteError.credential
+        }
         if let enrollmentState, enrollmentState.range(of: "\\AWeQRemoteNetwork-Enrolled-[a-f0-9]{64}\\z", options: .regularExpression) == nil {
             throw RemoteError.credential
         }
@@ -286,6 +337,9 @@ struct SavedComputers: Codable {
             query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else { throw RemoteError.credential }
         } else if status != errSecSuccess { throw RemoteError.credential }
+    }
+    static func delete() {
+        SecItemDelete(query as CFDictionary)
     }
 }
 

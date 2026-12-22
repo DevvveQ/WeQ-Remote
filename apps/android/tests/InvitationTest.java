@@ -58,6 +58,14 @@ public final class InvitationTest {
             Invitation actual = Invitation.parse(new com.google.zxing.MultiFormatReader().decode(desktop).getText());
             require(actual.multiRoute && actual.endpoints.size() == 8 && actual.authKey != null, "desktop runtime maximum-route QR decode");
         }
+        require(Invitation.isDirectEndpoint("https://192.168.1.8:7692"), "direct LAN endpoint");
+        require(Invitation.isDirectEndpoint("https://100.64.0.1:7692"), "direct tailnet endpoint");
+        require(!Invitation.isDirectEndpoint("http://100.64.0.1:7691"), "embedded is not direct");
+        require(Invitation.isTailnetEndpoint("http://100.64.0.1:7691"), "embedded tailnet endpoint");
+        require("局域网".equals(Invitation.routeKind("https://192.168.1.8:7692")), "LAN label");
+        require("局域网".equals(Invitation.routeKind("https://172.16.0.2:7692")), "172.16 LAN label");
+        require("系统 Tailscale".equals(Invitation.routeKind("https://100.64.0.1:7692")), "system tailscale label");
+        require("内嵌 Tailscale".equals(Invitation.routeKind("http://100.64.0.1:7691")), "embedded tailscale label");
         System.out.println("Invitation tests passed: parsing, destination, duplicates, random credential, SHA-256, real QR decode");
     }
     private static void reject(String link) throws Exception { try { Invitation.parse(link); } catch (Exception expected) { return; } throw new AssertionError("unsafe invitation accepted"); }

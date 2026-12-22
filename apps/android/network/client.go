@@ -325,6 +325,16 @@ func (c *Client) UsesEmbeddedNetwork() bool {
 	return active.server != nil
 }
 
+// ActiveEndpoint 返回当前真正承载请求的地址；单路直连返回其固定地址。
+func (c *Client) ActiveEndpoint() string {
+	if c.routes != nil {
+		c.routes.mu.Lock()
+		defer c.routes.mu.Unlock()
+		return c.routes.endpoint
+	}
+	return c.directEndpoint
+}
+
 func (c *Client) statusContext(parent context.Context) (string, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

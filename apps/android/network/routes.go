@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"slices"
 	"strings"
@@ -27,6 +28,7 @@ type remoteRoutes struct {
 	stateDir     string
 	authKey      string
 	closed       bool
+	pinned       bool
 	// 已配对设备恢复连接时，选路探测直接读取鉴权状态，结果留给首次状态请求复用。
 	probeToken string
 	probeRaw   string
@@ -160,6 +162,172 @@ func updatedRoutes(raw, active, knownPin string, allowsEmbedded bool) (routeCata
 	return catalog, true
 }
 
+// PinRoute 将当前候选列表锁死为严格固定模式，后续 RefreshRoutes 只更新返回目录而不扩充重试候选。
+func (c *Client) PinRoute() {
+	if c.routes == nil {
+		return
+	}
+	c.routes.mu.Lock()
+	c.routes.pinned = true
+	c.routes.mu.Unlock()
+}
+
+// RouteProbeResult 是逐条探测候选地址的结果。
+type RouteProbeResult struct {
+	Endpoint  string `json:"endpoint"`
+	OK        bool   `json:"ok"`
+	LatencyMs int64  `json:"latencyMs"`
+	Error     string `json:"error"`
+}
+
+// ProbeRoutes 并发只读探测全部候选地址（不会启动新内嵌节点，也不影响当前网页连接）。
+func (n *Network) ProbeRoutes(stateDir, rawEndpoints, fingerprint, token string, timeoutMillis int64) string {
+	return n.probeRoutes(stateDir, rawEndpoints, fingerprint, token, timeoutMillis, nil)
+}
+
+func (n *Network) probeRoutes(stateDir, rawEndpoints, fingerprint, token string, timeoutMillis int64, open func(context.Context, string) (*Client, bool, error)) string {
+	var endpoints []string
+	if len(rawEndpoints) > 4096 || json.Unmarshal([]byte(rawEndpoints), &endpoints) != nil || len(endpoints) == 0 || len(endpoints) > 8 || !hexCredential(token) {
+		return "[]"
+	}
+	if timeoutMillis <= 0 {
+		timeoutMillis = 4000
+	} else if timeoutMillis > 10000 {
+		timeoutMillis = 10000
+	}
+	timeout := time.Duration(timeoutMillis) * time.Millisecond
+	results := make([]RouteProbeResult, len(endpoints))
+	var wg sync.WaitGroup
+	for i, ep := range endpoints {
+		wg.Add(1)
+		go func(idx int, address string) {
+			defer wg.Done()
+			results[idx] = probeSingleRoute(n, stateDir, address, fingerprint, token, timeout, open)
+		}(i, ep)
+	}
+	wg.Wait()
+	encoded, err := json.Marshal(results)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
+}
+
+func probeSingleRoute(n *Network, stateDir, endpoint, fingerprint, token string, timeout time.Duration, open func(context.Context, string) (*Client, bool, error)) RouteProbeResult {
+	res := RouteProbeResult{Endpoint: endpoint}
+	isEmbedded := validEndpoint(endpoint)
+	isDirect := validDirectEndpoint(endpoint)
+	if !isEmbedded && !isDirect {
+		res.Error = "地址无效"
+		return res
+	}
+	if isDirect && !hexCredential(fingerprint) {
+		res.Error = "缺少证书指纹"
+		return res
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), connectionCheckKey{}, true), timeout)
+	defer cancel()
+	var client *Client
+	var owned bool
+	var err error
+	if open != nil {
+		client, owned, err = open(ctx, endpoint)
+		if err != nil {
+			res.Error = probeErrorMessage(ctx, err)
+			return res
+		}
+	} else if isDirect {
+		client, err = NewDirectClient(endpoint, fingerprint)
+		if err != nil {
+			res.Error = "无法建立探测"
+			return res
+		}
+		owned = true
+	} else {
+		if n == nil {
+			res.Error = "内嵌网络未启动"
+			return res
+		}
+		n.mu.Lock()
+		if !n.closed && n.client != nil && n.directory == stateDir {
+			client = n.client
+		}
+		n.mu.Unlock()
+		if client == nil {
+			res.Error = "内嵌网络未启动"
+			return res
+		}
+		rawStatus, statusErr := client.statusContext(ctx)
+		if statusErr != nil {
+			res.Error = "内嵌网络未就绪"
+			return res
+		}
+		var status struct {
+			State    string `json:"state"`
+			LoginURL string `json:"loginURL"`
+		}
+		if json.Unmarshal([]byte(rawStatus), &status) != nil || status.State != "Running" {
+			switch status.State {
+			case "NeedsLogin":
+				res.Error = "等待网络登录"
+			case "NeedsMachineAuth":
+				res.Error = "等待管理员批准"
+			default:
+				res.Error = "内嵌网络未就绪"
+			}
+			return res
+		}
+	}
+	if owned {
+		defer client.Close()
+	}
+	started := time.Now()
+	raw, err := client.requestContext(ctx, endpoint, "/v1/status", "GET", token, "")
+	if err != nil {
+		res.Error = probeErrorMessage(ctx, err)
+		return res
+	}
+	var envelope struct {
+		Status int    `json:"status"`
+		Body   string `json:"body"`
+	}
+	var reply struct {
+		Product  string `json:"product"`
+		Protocol int    `json:"protocol"`
+		Scope    string `json:"scope"`
+		Online   bool   `json:"online"`
+	}
+	if json.Unmarshal([]byte(raw), &envelope) != nil {
+		res.Error = "响应不兼容"
+		return res
+	}
+	if envelope.Status == 401 {
+		res.Error = "未授权"
+		return res
+	}
+	if envelope.Status < 200 || envelope.Status >= 300 {
+		res.Error = fmt.Sprintf("HTTP %d", envelope.Status)
+		return res
+	}
+	if json.Unmarshal([]byte(envelope.Body), &reply) != nil || reply.Product != "WeQ Remote" || reply.Protocol != 1 || reply.Scope != "status:read" || !reply.Online {
+		res.Error = "响应不兼容"
+		return res
+	}
+	res.OK = true
+	res.LatencyMs = time.Since(started).Milliseconds()
+	return res
+}
+
+func probeErrorMessage(ctx context.Context, err error) string {
+	if errors.Is(err, errPinnedCertificate) {
+		return "证书不匹配"
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return "超时"
+	}
+	return "不可达"
+}
+
 // RefreshRoutes 应用已通过鉴权的状态响应。调用方的原始入口保持有效，供网页网关与状态请求使用。
 func (c *Client) RefreshRoutes(endpoint, token, pin, raw string, allowsEmbedded bool) string {
 	if r := c.routes; r != nil {
@@ -178,12 +346,15 @@ func (c *Client) RefreshRoutes(endpoint, token, pin, raw string, allowsEmbedded 
 		return ""
 	}
 	if r := c.routes; r != nil {
-		r.endpoints, r.pin = catalog.Endpoints, catalog.Pin
-		for address, client := range r.clients {
-			if !slices.Contains(r.endpoints, address) {
-				delete(r.clients, address)
-				if r.ownsClient(address) && client != r.active {
-					client.Close()
+		r.pin = catalog.Pin
+		if !r.pinned {
+			r.endpoints = catalog.Endpoints
+			for address, client := range r.clients {
+				if !slices.Contains(r.endpoints, address) {
+					delete(r.clients, address)
+					if r.ownsClient(address) && client != r.active {
+						client.Close()
+					}
 				}
 			}
 		}

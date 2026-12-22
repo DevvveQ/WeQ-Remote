@@ -475,6 +475,51 @@ final class RemoteProtocolTests: XCTestCase {
             XCTAssertEqual(status.themeAccent, expected)
         }
     }
+
+    func testRouteClassificationAndStrictPreferredEndpointPin() throws {
+        let lan = URL(string: "https://192.168.1.8:7692")!
+        let secondLan = URL(string: "https://10.0.0.2:7692")!
+        let system = URL(string: "https://100.64.0.10:7692")!
+        let embedded = URL(string: "http://100.64.0.10:7691")!
+        let pin = String(repeating: "f", count: 64)
+        let token = String(repeating: "a", count: 64)
+        XCTAssertEqual(RemoteRouteKind.classify(lan), .lan)
+        XCTAssertEqual(RemoteRouteKind.classify(secondLan), .lan)
+        XCTAssertEqual(RemoteRouteKind.classify(system), .systemTailscale)
+        XCTAssertEqual(RemoteRouteKind.classify(embedded), .embeddedTailscale)
+
+        var saved = SavedConnection(endpoint: lan, token: token, fingerprint: pin,
+                                    endpoints: [lan, system, embedded], routeFingerprint: pin,
+                                    allowsEmbedded: true, preferredEndpoint: system)
+        try saved.validate()
+        let decoded = try JSONDecoder().decode(SavedConnection.self, from: JSONEncoder().encode(saved))
+        XCTAssertEqual(decoded.preferredEndpoint, system)
+        XCTAssertEqual(decoded.connectionTargets, [system])
+
+        saved.preferredEndpoint = URL(string: "https://192.168.99.9:7692")!
+        try saved.validate()
+        XCTAssertEqual(saved.connectionTargets, [saved.preferredEndpoint!])
+
+        let directOnly = SavedConnection(endpoint: lan, token: token, fingerprint: pin,
+                                         endpoints: [lan, system], routeFingerprint: pin,
+                                         allowsEmbedded: false, preferredEndpoint: embedded)
+        XCTAssertThrowsError(try directOnly.validate())
+        XCTAssertNil(directOnly.validPreferredEndpoint)
+        XCTAssertEqual(directOnly.connectionTargets, [lan, system])
+
+        let refreshInvite = try PairingInvitation("weq-remote://pair?v=4&endpoint=\(lan)&endpoint=\(secondLan)&invitation=\(String(repeating: "c", count: 64))&fingerprint=\(pin)")
+        let updated = try saved.updatingRoutes(from: refreshInvite, selected: lan)
+        XCTAssertNil(updated.preferredEndpoint)
+
+        saved.preferredEndpoint = lan
+        let kept = try saved.updatingRoutes(from: refreshInvite, selected: secondLan)
+        XCTAssertEqual(kept.preferredEndpoint, lan)
+
+        XCTAssertEqual(routeProbeErrorMessage(RemoteError.certificate), "证书不匹配")
+        XCTAssertEqual(routeProbeErrorMessage(RemoteError.unauthorized), "未授权")
+        XCTAssertEqual(routeProbeErrorMessage(URLError(.timedOut)), "超时")
+        XCTAssertEqual(routeProbeErrorMessage(URLError(.cannotConnectToHost)), "不可达")
+    }
 }
 
 private final class DeviceInfoURLProtocol: URLProtocol {

@@ -72,6 +72,34 @@ final class Invitation {
         if (!tailnet && !(direct && lan)) throw new IllegalArgumentException("只允许局域网或 TS 网络地址");
     }
 
+    static boolean isDirectEndpoint(String address) {
+        if (address == null) return false;
+        try { validateEndpoint(address, true); return true; }
+        catch (Exception ignored) { return false; }
+    }
+
+    static boolean isTailnetEndpoint(String address) {
+        if (address == null) return false;
+        try { validateEndpoint(address, false); return true; }
+        catch (Exception ignored) { return false; }
+    }
+
+    static String routeKind(String address) {
+        if (address == null) return "未选择";
+        if (address.startsWith("http://")) return "内嵌 Tailscale";
+        try {
+            String host = new URI(address).getHost();
+            if (host != null && host.startsWith("100.")) {
+                String[] parts = host.split("\\.", -1);
+                if (parts.length == 4) {
+                    int second = Integer.parseInt(parts[1]);
+                    if (second >= 64 && second <= 127) return "系统 Tailscale";
+                }
+            }
+        } catch (Exception ignored) { }
+        return "局域网";
+    }
+
     static String credential() { byte[] bytes = new byte[32]; new SecureRandom().nextBytes(bytes); return hex(bytes); }
     static String hash(String token) throws Exception { return hex(MessageDigest.getInstance("SHA-256").digest(token.getBytes("UTF-8"))); }
     private static String hex(byte[] bytes) { StringBuilder text = new StringBuilder(); for (byte b : bytes) text.append(String.format(java.util.Locale.ROOT, "%02x", b & 255)); return text.toString(); }

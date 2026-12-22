@@ -1,6 +1,6 @@
 # WeQ Remote 协议
 
-电脑端实现位于 [WeQ 的 Remote 模块](https://github.com/weq-devs/WeQ/tree/dev/apps/desktop/src/main/remote)，手机端见 [iOS 协议客户端](../apps/ios/Sources/RemoteProtocol.swift)、[Android 网络模块](../apps/android/network)及[共用本机网关](../apps/android/network/webgateway)。两端独立发布，当前状态协议为 1。不兼容变更须显式提升协议版本并提示升级。
+电脑端实现位于 [WeQ 的 Remote 模块](https://github.com/DevvveQ/WeQ/tree/dev/apps/desktop/src/main/remote)，手机端见 [iOS 协议客户端](../apps/ios/Sources/RemoteProtocol.swift)、[Android 网络模块](../apps/android/network)及[共用本机网关](../apps/android/network/webgateway)。两端独立发布，当前状态协议为 1。不兼容变更须显式提升协议版本并提示升级。
 
 ## 邀请版本
 
@@ -21,7 +21,7 @@
 2. 配对请求提交 `invitation`、设备 `name`、随机令牌的 SHA-256 `tokenHash` 和所需权限（完整 Web 使用 `scope: web:access`）。响应为 `id, code, expiresAt`。
 3. 手机以原始令牌作为 Bearer 查询 `GET /v1/pair/:id`，读取 `id, approved, scope`，由电脑明确批准。切到后台暂停轮询，不丢弃内存中的申请；回前台使用同一申请和令牌继续查询，不重发配对请求。即使回来时确认时限已过，也会查询一次，取回电脑在时限内保存的批准。临时连不上时可在有效期内继续查询，v4 换入口时仍用 hello 探测。授权拒绝、协议不兼容、未获批准且过期或取消会结束配对。
 
-v4 保存全部入口及公共指纹。局域网、系统 Tailscale 和已配置的内嵌 Tailscale 并发探测，首个成功结果胜出并取消其余探测。同类 HTTPS 备用地址按 150 毫秒错峰，内嵌 HTTP 共用一个 worker。含新 Key 的二维码先完成入网，再选路。401、协议不兼容或主动取消终止当前选择。单个地址的证书失败允许其他候选继续完成校验。恢复已授权连接时直接复用选路取得的鉴权状态。为已保存电脑重新扫码时，复用令牌验证新地址与指纹，成功后才替换。旧连接资料在失败或停止时保留。
+v4 保存全部入口及公共指纹。默认「自动」模式下，局域网、系统 Tailscale 和已配置的内嵌 Tailscale 并发探测，首个成功结果胜出并取消其余探测。同类 HTTPS 备用地址按 150 毫秒错峰，内嵌 HTTP 共用一个 worker。用户也可在「连接方式与地址」中查看全部已保存地址、并发只读探测耗时（不启动新的内嵌节点），或为当前电脑严格固定某个地址（`preferredEndpoint`）；固定后连接失败不静默回退到其他线路，电脑更新地址快照也不清空该偏好，仅在重新扫码且新邀请不再包含该地址时恢复自动。含新 Key 的二维码先完成入网，再选路。401、协议不兼容或主动取消终止当前选择。单个地址的证书失败允许其他候选继续完成校验。恢复已授权连接时直接复用选路取得的鉴权状态。为已保存电脑重新扫码时，复用令牌验证新地址与指纹，成功后才替换。旧连接资料在失败或停止时保留。
 
 手机可保存多个授权，启动时恢复上次选中的授权。旧单台凭据和入网身份沿用；首次写入时保存为列表。配对成功后才新增并选中电脑，切换会结束旧网页及业务请求。粘贴或打开已知指纹的邀请会验证并更新对应授权；无法凭指纹匹配的旧版邀请可用显式「更新连接资料」更新。清除或撤销一台电脑只移除该授权及其缓存。
 

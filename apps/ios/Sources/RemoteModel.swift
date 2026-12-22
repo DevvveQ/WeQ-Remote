@@ -91,7 +91,22 @@ final class RemoteModel: ObservableObject {
     private var foregroundPending = false
     private var networkCostMonitorID: UUID?
     private var credentialsReadable = true
-    private var credentialsError: CredentialLoadError?
+    @Published private(set) var credentialsError: CredentialLoadError?
+    enum RouteProbeState: Equatable {
+        case checking, reachable(Int), failed(String)
+    }
+    @Published private(set) var routeProbes: [URL: RouteProbeState] = [:]
+    @Published private(set) var probingRoutes = false
+    @Published private(set) var switchingRoute = false
+    @Published private(set) var routeSwitchError: String?
+    var activeEndpoint: URL? { api?.endpoint }
+    var preferredEndpoint: URL? { selectedComputer?.validPreferredEndpoint }
+    var availableEndpoints: [URL] {
+        guard let selected = selectedComputer else { return [] }
+        var list = selected.availableEndpoints
+        if let preferred = selected.validPreferredEndpoint, !list.contains(preferred) { list.append(preferred) }
+        return list
+    }
 
     func monitorConnectionHealth() async {
         let costID = UUID()
@@ -224,7 +239,7 @@ final class RemoteModel: ObservableObject {
     }
     var connectionRoute: String {
         guard let api else { return "未选择" }
-        return api.endpoint.scheme == "http" ? "内嵌 Tailscale" : "系统网络（HTTPS）"
+        return RemoteRouteKind.classify(api.endpoint).rawValue
     }
     var tailscaleStatus: String {
         if api?.endpoint.scheme == "https" {
@@ -235,7 +250,133 @@ final class RemoteModel: ObservableObject {
     var connectionDetails: String {
         let checked = health.checkedAt?.formatted(date: .omitted, time: .standard) ?? "尚未验证"
         let latency = health.latency.map { "\($0) ms" } ?? "—"
-        return "连接：\(api == nil ? "未连接" : health.status)\n电脑：\(api?.endpoint.absoluteString ?? selectedComputer?.label ?? "未选择")\n连接方式：\(connectionRoute)\nTailscale：\(tailscaleStatus)\n最近成功：\(checked)\n请求耗时：\(latency)\n\(versionInfo)"
+        let mode: String
+        if let preferred = preferredEndpoint {
+            let missing = selectedComputer?.availableEndpoints.contains(preferred) == false ? "（电脑当前未上报）" : ""
+            mode = "已固定：\(preferred.absoluteString)\(missing)"
+        } else {
+            mode = "自动（并发探测）"
+        }
+        return "连接：\(api == nil ? "未连接" : health.status)\n电脑：\(api?.endpoint.absoluteString ?? selectedComputer?.label ?? "未选择")\n连接方式：\(connectionRoute)\n选路模式：\(mode)\nTailscale：\(tailscaleStatus)\n最近成功：\(checked)\n请求耗时：\(latency)\n\(versionInfo)"
+    }
+
+    func retryLoadCredentials() {
+        _ = ensureCredentialsLoaded(allowResetOnCorruption: false)
+    }
+
+    func resetCorruptedCredentials() {
+        guard credentialsError == .corrupted else { return }
+        disconnect()
+        SavedComputers.delete()
+        savedComputers = SavedComputers()
+        credentialsReadable = true
+        credentialsError = nil
+        rememberedComputer = false
+        failure = nil
+        updateCachedWebAvailability()
+    }
+
+    func probeAllRoutes() async {
+        guard let saved = selectedComputer, !probingRoutes else { return }
+        let list = availableEndpoints
+        guard !list.isEmpty else { return }
+        probingRoutes = true
+        routeProbes = Dictionary(uniqueKeysWithValues: list.map { ($0, .checking) })
+        let token = saved.token
+        let pin = saved.routeFingerprint ?? saved.fingerprint
+        let enrollment = saved.enrollmentState
+        let results = await withTaskGroup(of: (URL, RouteProbeState).self, returning: [URL: RouteProbeState].self) { group in
+            for url in list {
+                group.addTask { @MainActor in
+                    if url.scheme == "http" && !self.network.hasRunningNode(for: enrollment) {
+                        let reason = self.network.message == "未启动" ? "内嵌网络未启动" : self.network.message
+                        return (url, .failed(reason))
+                    }
+                    let start = ContinuousClock.now
+                    do {
+                        let probeAPI = try await self.connectionAPI(endpoint: url, fingerprint: pin, timeout: 4)
+                        defer { probeAPI.session.invalidateAndCancel() }
+                        let value: ComputerStatus = try await probeAPI.request("v1/status", token: token, timeout: 4)
+                        try value.validate()
+                        return (url, .reachable(elapsedMillis(ContinuousClock.now - start)))
+                    } catch {
+                        return (url, .failed(routeProbeErrorMessage(error)))
+                    }
+                }
+            }
+            var collected: [URL: RouteProbeState] = [:]
+            for await (url, state) in group { collected[url] = state }
+            return collected
+        }
+        if selectedComputer?.id == saved.id {
+            routeProbes = results
+        }
+        probingRoutes = false
+    }
+
+    func selectRoutePreference(_ target: URL?) async {
+        guard !pairingInProgress, !switchingRoute, var saved = selectedComputer else { return }
+        if let target, !(PairingInvitation.isDirectEndpoint(target) || (PairingInvitation.isTailnetEndpoint(target) && saved.canUseEmbedded)) {
+            routeSwitchError = "目标地址无效或当前配对不允许内嵌线路。"
+            return
+        }
+        saved.preferredEndpoint = target
+        do {
+            try saveComputer(saved)
+            routeSwitchError = nil
+        } catch {
+            routeSwitchError = "无法保存连接方式偏好。"
+            return
+        }
+        guard webSession != nil else {
+            await connectFromHome()
+            return
+        }
+        let targets = saved.connectionTargets
+        let pin = saved.routeFingerprint ?? saved.fingerprint
+        let generation = revision
+        switchingRoute = true
+        defer { switchingRoute = false }
+        do {
+            let selection = try await selectConnection(targets, pin: pin, probe: .status, token: saved.token, timeout: 12)
+            var adopted = false
+            defer { if !adopted { selection.api.session.invalidateAndCancel() } }
+            guard generation == revision, selectedComputer?.id == saved.id else { return }
+            let activePin = selection.api.endpoint.scheme == "https" ? pin : nil
+            if !testMode {
+                try await network.attachWeb(endpoint: selection.api.endpoint, token: saved.token, fingerprint: activePin, release: selection.status?.webRelease ?? "")
+            }
+            guard generation == revision, selectedComputer?.id == saved.id else { return }
+            api?.session.invalidateAndCancel()
+            api = selection.api
+            adopted = true
+            fingerprint = activePin
+            computerAddress = selection.api.endpoint.host
+            paired = true
+            connected = true
+            reconnectPaused = false
+            routeSwitchError = nil
+            failure = nil
+            latency = selection.latencyMillis
+            checkedAt = Date()
+            acceptThemeAccent(selection.status)
+            refreshConnectionRoutes(selection.status?.connectionRoutes, active: selection.api.endpoint, token: saved.token)
+            health.succeeded(at: Date(), latency: selection.latencyMillis)
+            publishConnectionHealth()
+            scheduleConnectionWarning()
+        } catch {
+            guard generation == revision, selectedComputer?.id == saved.id else { return }
+            if target != nil {
+                api?.session.invalidateAndCancel()
+                api = nil
+            }
+            connected = false
+            routeSwitchError = target.map { "已固定连接 \($0.absoluteString)，但当前无法访问。可切回自动选路或选择其他地址。" }
+                ?? error.localizedDescription
+            health.checkFailed()
+            publishConnectionHealth()
+            scheduleConnectionWarning()
+        }
     }
 
     func checkUpdates() async {
@@ -250,14 +391,15 @@ final class RemoteModel: ObservableObject {
             let prefixes = try JSONDecoder().decode([String].self, from: Data(contentsOf: url))
             updateMessage = "正在读取发布版本…"
             let release = try await UpdateMirrors.release(includePrerelease: includePrerelease)
-            updateMessage = "测速中（\(prefixes.count) 个源）"
-            let ranked = try await UpdateMirrors.resolve(prefixes: prefixes, release: release, sample: !network.dataSaverEnabled)
+            let sampled = !network.dataSaverEnabled
+            updateMessage = sampled ? "测速中（\(prefixes.count) 个源）" : "正在检查下载源（\(prefixes.count) 个）"
+            let ranked = try await UpdateMirrors.resolve(prefixes: prefixes, release: release, sample: sampled)
             guard let best = ranked.first else { throw RemoteError.response }
             let version = best.manifest.version
             releaseURL = URL(string: "https://github.com/DevvveQ/WeQ-Remote/releases/tag/v\(version.text)")
             if version > current { updateDownloads = ranked }
             let result = version > current ? "发现新版本 v\(version.text)\n当前 v\(appVersion) → v\(version.text)" : version == current ? "已是最新版本\n当前 v\(appVersion)" : "当前 v\(appVersion)，最新发布为 v\(version.text)"
-            updateMessage = "\(result)\n已自动选择加速站 \(best.label)（已测速）"
+            updateMessage = "\(result)\n已自动选择加速站 \(best.label)\(sampled ? "（已测速）" : "（省流量，未下载测速）")"
             if version > current { updateMessage += "\n下载为未签名 IPA，需签名后安装。" }
         } catch { updateMessage = "检查更新失败，无法读取发布版本或连接加速站，请检查网络后重试。" }
     }
@@ -461,7 +603,8 @@ final class RemoteModel: ObservableObject {
             rememberedComputer = true
             network.useEnrollmentState(saved.enrollmentState)
             message = "正在连接电脑"
-            let selection = try await selectConnection(saved.endpoints ?? [saved.endpoint], pin: saved.routeFingerprint ?? saved.fingerprint, probe: restoreProbe(for: saved.endpoints), token: saved.token)
+            let targets = saved.connectionTargets
+            let selection = try await selectConnection(targets, pin: saved.routeFingerprint ?? saved.fingerprint, probe: restoreProbe(for: targets), token: saved.token)
             guard generation == revision else { selection.api.session.invalidateAndCancel(); return }
             endpoints = saved.endpoints; routeFingerprint = saved.routeFingerprint
             allowsEmbedded = saved.canUseEmbedded
@@ -674,6 +817,9 @@ final class RemoteModel: ObservableObject {
             return false
         }
         network.clearWebCache(for: saved)
+        if let state = saved.enrollmentState, !updated.computers.contains(where: { $0.enrollmentState == state }) {
+            network.removeEnrollmentState(state)
+        }
         network.beginStop()
         network.useEnrollmentState(selectedComputer?.enrollmentState)
         return true
@@ -926,7 +1072,8 @@ final class RemoteModel: ObservableObject {
         let updated = SavedConnection(endpoint: active, token: token,
                                       fingerprint: active.scheme == "https" ? catalog.fingerprint : nil,
                                       endpoints: routes, routeFingerprint: catalog.fingerprint, allowsEmbedded: allowsEmbedded,
-                                      enrollmentState: selectedComputer?.enrollmentState, name: selectedComputer?.name)
+                                      enrollmentState: selectedComputer?.enrollmentState, name: selectedComputer?.name,
+                                      preferredEndpoint: selectedComputer?.preferredEndpoint)
         do { try saveComputer(updated) } catch { return }
         endpoints = routes
         routeFingerprint = catalog.fingerprint
@@ -969,7 +1116,7 @@ final class RemoteModel: ObservableObject {
             if generation == revision, !Task.isCancelled {
                 connectionFailed()
                 let routeError = (error as? RemoteWebStartupError)?.loadCause ?? error
-                if let endpoints, remoteRouteCanRetry(routeError) {
+                if let endpoints, selectedComputer?.validPreferredEndpoint == nil, remoteRouteCanRetry(routeError) {
                     do {
                         let replacement = try await selectConnection(endpoints, pin: routeFingerprint, probe: .status, token: credential.token)
                         var adopted = false
@@ -1006,11 +1153,13 @@ final class RemoteModel: ObservableObject {
         defer { if generation == revision { busy = false } }
         do {
             if !testMode, recover || foregroundPending { await network.ensureLocalServices() }
+            let pinned = selectedComputer?.validPreferredEndpoint
             let selection: RemoteSelection = try await withRemoteTimeout(timeout, discard: { (selection: RemoteSelection) in
                 if selection.api.session !== api.session { selection.api.session.invalidateAndCancel() }
             }) { [self] in
                 if recover {
-                    return try await selectConnection(endpoints ?? [api.endpoint], pin: routeFingerprint ?? fingerprint, probe: .status, token: credential.token, timeout: timeout)
+                    let candidates = pinned.map { [$0] } ?? (endpoints ?? [api.endpoint])
+                    return try await selectConnection(candidates, pin: routeFingerprint ?? fingerprint, probe: .status, token: credential.token, timeout: timeout)
                 }
                 let start = ContinuousClock.now
                 let value: ComputerStatus = try await api.request("v1/status", token: credential.token, timeout: timeout)
@@ -1061,7 +1210,13 @@ final class RemoteModel: ObservableObject {
     }
 
     private func showConnectionFailure(_ error: Error) {
-        if case RemoteError.http(let code) = error {
+        if let preferred = selectedComputer?.validPreferredEndpoint, remoteRouteCanRetry(error) {
+            let missing = selectedComputer?.availableEndpoints.contains(preferred) == false
+            let detail = missing
+                ? "已固定的地址 \(preferred.absoluteString) 已不在电脑当前地址列表中，可切回自动选路或选择其他地址。"
+                : "已固定连接 \(preferred.absoluteString)，但当前无法访问。可切回自动选路或选择其他地址。"
+            failure = .init(kind: .connection, detail: detail)
+        } else if case RemoteError.http(let code) = error {
             failure = .init(kind: .verification, detail: "电脑返回 HTTP \(code)。")
         } else if case RemoteError.certificate = error {
             failure = .init(kind: .verification, detail: error.localizedDescription)
@@ -1104,6 +1259,10 @@ final class RemoteModel: ObservableObject {
         health = ConnectionHealth()
         webDownload = nil
         webDevelopmentProgress = nil
+        routeProbes.removeAll()
+        probingRoutes = false
+        switchingRoute = false
+        routeSwitchError = nil
         reconnectPaused = true
         for session in probingSessions.values { session.invalidateAndCancel() }
         probingSessions.removeAll()

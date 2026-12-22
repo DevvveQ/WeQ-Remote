@@ -420,3 +420,83 @@ func TestRestoreProbeRejectsRevokedDevice(t *testing.T) {
 		t.Fatalf("revoked device must stop route selection, got %v", err)
 	}
 }
+
+func TestActiveEndpointReportsWinningRouteAndPinBlocksFallback(t *testing.T) {
+	first, second, third := "https://192.168.1.8:7691", "https://100.64.0.10:7692", "https://192.168.2.9:7691"
+	pin, token := strings.Repeat("f", 64), strings.Repeat("a", 64)
+	down := map[string]bool{first: true}
+	var mu sync.Mutex
+	routes := &remoteRoutes{endpoints: []string{first, second}, pin: pin, clients: make(map[string]*Client), probeToken: token}
+	routes.open = func(_ context.Context, endpoint string) (*Client, error) {
+		return &Client{directEndpoint: endpoint, ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			mu.Lock()
+			offline := down[endpoint]
+			mu.Unlock()
+			if offline {
+				return nil, errors.New("offline")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"product":"WeQ Remote","protocol":1,"scope":"status:read","online":true}`)), Header: make(http.Header)}, nil
+		})}}, nil
+	}
+	defer routes.close()
+	client := &Client{routes: routes}
+	if err := client.ConnectRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.ActiveEndpoint(); got != second {
+		t.Fatalf("ActiveEndpoint() = %q, want %q", got, second)
+	}
+
+	pinnedRoutes := &remoteRoutes{endpoints: []string{second}, pin: pin, clients: make(map[string]*Client), probeToken: token}
+	pinnedRoutes.open = routes.open
+	defer pinnedRoutes.close()
+	pinnedClient := &Client{routes: pinnedRoutes}
+	pinnedClient.PinRoute()
+	if err := pinnedClient.ConnectRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	rawCatalog := `{"endpoints":["` + third + `","` + second + `"],"fingerprint":"` + pin + `"}`
+	refreshed := pinnedClient.RefreshRoutes(second, token, pin, rawCatalog, false)
+	if !strings.Contains(refreshed, third) {
+		t.Fatalf("expected full refreshed catalog to be returned, got %q", refreshed)
+	}
+	mu.Lock()
+	down[second] = true
+	mu.Unlock()
+	if _, err := pinnedClient.CheckConnection(second, token, 500, true); err == nil {
+		t.Fatal("pinned client unexpectedly fell back to refreshed route")
+	}
+}
+
+func TestProbeRoutesReportsLatencyAndErrorsWithoutStartingEmbedded(t *testing.T) {
+	lan, system, embedded, badCert := "https://192.168.1.8:7691", "https://100.64.0.10:7692", "http://100.64.0.10:7691", "https://192.168.1.9:7691"
+	pin, token := strings.Repeat("f", 64), strings.Repeat("a", 64)
+	rawEndpoints, _ := json.Marshal([]string{lan, system, embedded, badCert})
+	network := NewNetwork()
+	encoded := network.probeRoutes(t.TempDir(), string(rawEndpoints), pin, token, 500, func(ctx context.Context, endpoint string) (*Client, bool, error) {
+		return &Client{directEndpoint: endpoint, ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch endpoint {
+			case lan:
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"product":"WeQ Remote","protocol":1,"scope":"status:read","online":true}`)), Header: make(http.Header)}, nil
+			case system:
+				return &http.Response{StatusCode: 401, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header)}, nil
+			case badCert:
+				return nil, errPinnedCertificate
+			default:
+				return nil, errors.New("unexpected embedded dial")
+			}
+		})}}, false, nil
+	})
+	var results []RouteProbeResult
+	if err := json.Unmarshal([]byte(encoded), &results); err != nil {
+		t.Fatalf("invalid probe JSON %q: %v", encoded, err)
+	}
+	if len(results) != 4 || !results[0].OK || results[1].Error != "未授权" || results[2].Error != "不可达" || results[3].Error != "证书不匹配" {
+		t.Fatalf("unexpected probe results: %+v", results)
+	}
+	embeddedOnly := network.ProbeRoutes(t.TempDir(), `["`+embedded+`"]`, "", token, 500)
+	var embeddedRes []RouteProbeResult
+	if err := json.Unmarshal([]byte(embeddedOnly), &embeddedRes); err != nil || len(embeddedRes) != 1 || embeddedRes[0].OK || embeddedRes[0].Error != "内嵌网络未启动" {
+		t.Fatalf("unexpected idle embedded probe result: %s", embeddedOnly)
+	}
+}

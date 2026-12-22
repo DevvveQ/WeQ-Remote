@@ -58,6 +58,7 @@ struct RemoteView: View {
     @State private var renamingComputer: SavedConnection?
     @State private var renameText = ""
     @State private var renameFailed = false
+    @State private var confirmingCredentialReset = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var pairingTask: Task<Void, Never>?
@@ -117,6 +118,12 @@ struct RemoteView: View {
                 }
                 Section("连接详情") {
                     Text(model.connectionDetails).font(.subheadline).textSelection(.enabled)
+                    if let loginURL = network.loginURL {
+                        Link("打开 Tailscale 登录", destination: loginURL)
+                    }
+                    if model.selectedComputer != nil && !model.addingComputer {
+                        NavigationLink("连接方式与地址") { routesView }
+                    }
                     if model.paired && model.failure?.kind.retriesWeb != true {
                         Button("立即检查") {
                             Task { await model.reconnect(manually: true) }
@@ -156,6 +163,93 @@ struct RemoteView: View {
             .navigationTitle("更多").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { model.showingDetails = false } } }
         }.tint(accent)
+    }
+
+    private var routesView: some View {
+        let current = model.selectedComputer
+        let reported = current?.availableEndpoints ?? []
+        let preferred = model.preferredEndpoint
+        let active = model.activeEndpoint
+        return List {
+            if let switchError = model.routeSwitchError {
+                Section {
+                    Text(switchError).font(.subheadline).foregroundStyle(Color(uiColor: .systemRed))
+                }
+            }
+            Section {
+                Button {
+                    Task { await model.selectRoutePreference(nil) }
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自动（并发探测，推荐）")
+                            Text("同时探测局域网与 Tailscale，使用最先响应的地址").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if preferred == nil { Image(systemName: "checkmark").foregroundStyle(accent) }
+                    }
+                }
+                .disabled(model.switchingRoute || model.pairingInProgress)
+            } footer: {
+                Text("手动固定某条地址后，连不上时不会自动回退到其他线路，可随时切回自动。")
+            }
+            Section("已保存地址") {
+                ForEach(model.availableEndpoints, id: \.self) { url in
+                    let isSelected = url == preferred
+                    let isInUse = model.connected && url == active
+                    let isMissing = !reported.contains(url)
+                    Button {
+                        Task { await model.selectRoutePreference(url) }
+                    } label: {
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(RemoteRouteKind.classify(url).rawValue).font(.subheadline.weight(.medium))
+                                    if isInUse {
+                                        Text("使用中").font(.caption2.weight(.medium))
+                                            .foregroundStyle(accent)
+                                            .padding(.horizontal, 6).padding(.vertical, 1)
+                                            .background(accent.opacity(0.14), in: Capsule())
+                                    }
+                                    if isMissing {
+                                        Text("电脑当前未上报").font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text(url.absoluteString).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                if let probe = model.routeProbes[url] {
+                                    switch probe {
+                                    case .checking:
+                                        Text("探测中…").font(.caption2).foregroundStyle(.secondary)
+                                    case .reachable(let ms):
+                                        Text("可达 · \(ms) ms").font(.caption2).foregroundStyle(Color(uiColor: .systemGreen))
+                                    case .failed(let reason):
+                                        Text(reason).font(.caption2).foregroundStyle(Color(uiColor: .systemRed))
+                                    }
+                                }
+                            }
+                            Spacer()
+                            if isSelected { Image(systemName: "checkmark").foregroundStyle(accent) }
+                        }
+                    }
+                    .disabled(model.switchingRoute || model.pairingInProgress)
+                }
+            }
+            Section {
+                Button {
+                    Task { await model.probeAllRoutes() }
+                } label: {
+                    HStack {
+                        Text(model.probingRoutes ? "正在探测…" : "探测全部")
+                        Spacer()
+                        if model.probingRoutes { ProgressView() }
+                    }
+                }
+                .disabled(model.probingRoutes || model.availableEndpoints.isEmpty)
+            }
+        }
+        .navigationTitle("连接方式与地址")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var themeAccentSection: some View {
@@ -277,6 +371,12 @@ struct RemoteView: View {
             }
         }
         .alert("无法保存电脑名称", isPresented: $renameFailed) { Button("好", role: .cancel) {} }
+        .alert("重置本机凭据？", isPresented: $confirmingCredentialReset) {
+            Button("取消", role: .cancel) {}
+            Button("重置", role: .destructive) { model.resetCorruptedCredentials() }
+        } message: {
+            Text("将清除损坏的本机连接凭据，需要重新扫码配对。")
+        }
     }
 
     private var topBar: some View {
@@ -434,6 +534,31 @@ struct RemoteView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("connectionError")
+            }
+            if let loginURL = network.loginURL, !model.webReady {
+                Link("打开 Tailscale 登录", destination: loginURL)
+                    .buttonStyle(.bordered)
+            }
+            if model.failure != nil, !model.addingComputer, model.preferredEndpoint != nil, !model.webReady {
+                Button("切回自动选路") {
+                    Task { await model.selectRoutePreference(nil) }
+                }
+                .buttonStyle(.bordered)
+            }
+            if let credentialError = model.credentialsError, !model.webReady {
+                VStack(spacing: 8) {
+                    Text(credentialError == .temporaryLock ? "本机凭据暂时锁定，请解锁设备后重试。" : "本机保存的电脑凭据已损坏，可重置后重新配对。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if credentialError == .temporaryLock {
+                        Button("重试读取凭据") { model.retryLoadCredentials() }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Button("重置本机凭据", role: .destructive) { confirmingCredentialReset = true }
+                            .buttonStyle(.bordered)
+                    }
+                }
             }
             if model.paired && model.testMode {
                 Button { Task { await model.refresh() } } label: { Label("验证连通", systemImage: "arrow.clockwise") }
