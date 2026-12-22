@@ -91,8 +91,8 @@ public final class MainActivity extends Activity {
     private long enrollmentDeadline;
     private View setupView;
     private android.widget.FrameLayout surface;
-    private View webShell, setupMenu, fallbackMenu;
-    private boolean webMenuReady, insetWebView, webKeyboardManaged;
+    private View webShell, webViewNotice, setupMenu, fallbackMenu;
+    private boolean webMenuReady, insetWebView, webKeyboardManaged, webViewNoticeDismissed;
     private boolean setupProgressFramePending;
     android.webkit.WebView webView;
     private WebFeatures webFeatures;
@@ -2369,7 +2369,40 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(reconnectPoll);
         if (visible && !reconnectPaused) main.postDelayed(reconnectPoll, 15000);
         surface.removeView(setupView);
+        maybeShowWebViewNotice();
         render();
+    }
+    private void maybeShowWebViewNotice() {
+        if (webViewNoticeDismissed || webViewNotice != null || !(webShell instanceof LinearLayout)) return;
+        String message = WebStartup.outdatedWebViewNotice(webViewVersion());
+        if (message == null) return;
+        boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(12), dp(8), dp(8), dp(8));
+        bar.setBackgroundColor(dark ? Color.rgb(58, 46, 20) : Color.rgb(255, 244, 214));
+        TextView note = text(message, 12);
+        note.setTextColor(dark ? Color.rgb(255, 224, 150) : Color.rgb(102, 68, 0));
+        note.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        bar.addView(note, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView dismiss = new TextView(this);
+        dismiss.setText("知道了");
+        dismiss.setTextSize(12);
+        dismiss.setTypeface(dismiss.getTypeface(), android.graphics.Typeface.BOLD);
+        dismiss.setTextColor(dark ? Color.rgb(255, 224, 150) : Color.rgb(102, 68, 0));
+        dismiss.setPadding(dp(12), dp(8), dp(12), dp(8));
+        dismiss.setMinHeight(dp(36));
+        dismiss.setGravity(android.view.Gravity.CENTER);
+        dismiss.setContentDescription("关闭 WebView 版本提示");
+        dismiss.setOnClickListener(view -> {
+            webViewNoticeDismissed = true;
+            if (bar.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) bar.getParent()).removeView(bar);
+            if (webViewNotice == bar) webViewNotice = null;
+        });
+        bar.addView(dismiss, new LinearLayout.LayoutParams(-2, -2));
+        webViewNotice = bar;
+        ((LinearLayout) webShell).addView(bar, new LinearLayout.LayoutParams(-1, -2));
     }
     private String webRecovery() {
         return computerVerified ? "本次已连到电脑，无需重新扫码。" : "可使用已保存的配对重试，无需重新扫码。";
@@ -2417,11 +2450,7 @@ public final class MainActivity extends Activity {
     }
     // Chromium 136 起全屏 WebView 可以把系统栏安全区透传给网页的 env(safe-area-inset-*).
     private boolean webViewHandlesSafeArea() {
-        try {
-            String version = webViewVersion();
-            if (version.isEmpty()) return false;
-            return Integer.parseInt(version.split("\\.")[0]) >= 136;
-        } catch (Exception e) { return false; }
+        return WebStartup.webViewMajor(webViewVersion()) >= 136;
     }
     void receiveWebKeyboardManaged(android.webkit.WebView page, boolean managed) {
         if (webView != page) return;
@@ -2471,6 +2500,7 @@ public final class MainActivity extends Activity {
             page.destroy();
         }
         if (webShell != null) { surface.removeView(webShell); webShell = null; }
+        webViewNotice = null;
     }
     @Override public void onBackPressed() {
         if (webFeatures != null && webFeatures.exitFullscreen()) return;

@@ -4,6 +4,28 @@ import java.util.Locale;
 
 /** 初始化失败只展示固定诊断，不把控制台中的凭据或业务原文带到连接首页。 */
 final class WebStartup {
+    static final int MIN_CSS_WEBVIEW_MAJOR = 111;
+
+    static int webViewMajor(String version) {
+        if (version == null) return 0;
+        String trimmed = version.trim();
+        if (trimmed.isEmpty()) return 0;
+        int dot = trimmed.indexOf('.');
+        String major = dot >= 0 ? trimmed.substring(0, dot) : trimmed;
+        try {
+            int parsed = Integer.parseInt(major);
+            return parsed > 0 ? parsed : 0;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
+    }
+
+    static String outdatedWebViewNotice(String version) {
+        int major = webViewMajor(version);
+        if (major <= 0 || major >= MIN_CSS_WEBVIEW_MAJOR) return null;
+        return "当前系统 WebView 版本（" + major + "）偏低，部分颜色或排版可能异常，建议更新 Android System WebView。";
+    }
+
     static String onlinePath(Object accountEntry) {
         return Boolean.TRUE.equals(accountEntry) ? "/_weq/connect" : "/";
     }

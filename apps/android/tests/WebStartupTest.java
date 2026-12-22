@@ -28,6 +28,18 @@ public final class WebStartupTest {
         check(WebStartup.resourceProblem("/_media/photo.js", 404) == null);
         check(WebStartup.resourceProblem("/assets/decoration.png", 404) == null);
         check(WebStartup.resourceProblem(null, 404) == null);
+        check(WebStartup.webViewMajor("108.0.5359.128") == 108);
+        check(WebStartup.webViewMajor("136") == 136);
+        check(WebStartup.webViewMajor(" 111.0 ") == 111);
+        check(WebStartup.webViewMajor("") == 0);
+        check(WebStartup.webViewMajor(null) == 0);
+        check(WebStartup.webViewMajor("unknown") == 0);
+        check(WebStartup.outdatedWebViewNotice("108.0.5359.128").contains("108"));
+        check(WebStartup.outdatedWebViewNotice("110.0.5481.65") != null);
+        check(WebStartup.outdatedWebViewNotice("111.0.5563.58") == null);
+        check(WebStartup.outdatedWebViewNotice("136.0.0.0") == null);
+        check(WebStartup.outdatedWebViewNotice("") == null);
+        check(WebStartup.outdatedWebViewNotice(null) == null);
         System.out.println("WebStartup tests passed");
     }
     static void check(boolean value) { if (!value) throw new AssertionError(); }

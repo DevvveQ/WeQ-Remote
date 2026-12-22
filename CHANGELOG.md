@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Android 低版本 WebView 提示**：在网页就绪后检测系统 WebView 主版本，低于 `111` 时在页面底部显示可关闭、不阻断使用的更新提示条，提醒部分颜色或排版可能异常。
+
 - **Android 截屏与启动报错**：移除 `MainActivity` 的全局 `FLAG_SECURE` 限制，恢复系统截屏与多任务预览；`WeQ 界面启动失败` 页面不再吞掉旧占位错误，会保留网页诊断摘要、控制台错误分类与当前 WebView 版本（仍过滤敏感业务原文）。
 - **软键盘开合过渡**：新增 `window.weqRemoteKeyboard` 桥接（配合新版 WeQ）。iOS 监听 `UIResponder` 键盘动画曲线并仅在键盘激活期间抑制 `WKWebView.scrollView` 自动偏移、过滤 iPadOS 浮空/分体键盘；Android API 30+ 通过 `WindowInsetsAnimation.Callback` 逐帧同步键盘与底部安全区（含 `displayCutout`）并消费 `ime` inset，旧网页保持兼容（Chromium `< 136` 下同样改为跟帧动画并避免重复扣除）。
 - 配合新版电脑端开启「Remote 直连 QQ 服务器」后，可直接查看聊天原图、视频、封面、闪照（双斜杠三档，不落盘缓存）及空间／群相册（含视频单段 Range 与 `Accept-Ranges: bytes`），并保存群文件、私聊文件（`grouptalk.c2c.qq.com/qqdownloadftnv5`）、闪传单文件和 SILK 语音原件（兼容标志字节与 `.amr`/`.silk`）。直连探测新增 `X-WeQ-Direct-Version: 2`（兼容旧版 `X-WeQ-Direct: 1`），优先复用缓存，无法直连时由电脑提供。
