@@ -40,6 +40,7 @@ type Gateway struct {
 	currentRelease      atomic.Value
 	activeRelease       atomic.Value
 	upstreamRelease     string        // protected by mu; empty for development and older computers
+	liveUnversioned     bool          // protected by mu; true when startup opened a live page without webRelease
 	releaseChanged      chan struct{} // protected by mu
 	routeDone           chan struct{}
 	releaseMu           sync.Mutex
@@ -312,6 +313,7 @@ func (g *Gateway) attachRelease(target *url.URL, transport http.RoundTripper, ve
 			active = version
 		}
 		g.activeRelease.Store(active)
+		g.liveUnversioned = active == "" && !Credential(version)
 	}
 	if base != nil && base == g.base && g.target != nil && target.String() == g.target.String() {
 		g.setUpstreamRelease(version, false)
@@ -383,6 +385,8 @@ func (g *Gateway) SetUpstreamRelease(version string) {
 func (g *Gateway) setUpstreamRelease(version string, attached bool) {
 	if !Credential(version) {
 		version = ""
+	} else {
+		g.liveUnversioned = false
 	}
 	changed := version != g.upstreamRelease
 	g.upstreamRelease = version

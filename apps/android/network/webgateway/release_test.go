@@ -697,6 +697,127 @@ func TestWaitForWorkspaceAlsoDefersOfflineDownloadWhenPreviousReleaseExists(t *t
 	if n := codeRequests.Load(); n != 0 {
 		t.Fatalf("downloaded %d offline dev chunks before workspace was seen", n)
 	}
+
+	req, _ := http.NewRequest(http.MethodGet, gateway.Origin()+updatePath+"?workspace=1&notice=1", nil)
+	req.AddCookie(&http.Cookie{Name: "weq_remote_local", Value: secret})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(initial) != "" {
+		t.Fatalf("live dev startup reported cached candidate %q (status %d, err %v)", initial, resp.StatusCode, err)
+	}
+
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if gateway.release() != prev {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if gateway.release() == prev || codeRequests.Load() != 2 {
+		t.Fatalf("workspace entry did not refresh dev offline cache: release=%s, codeRequests=%d", gateway.release(), codeRequests.Load())
+	}
+	if active := gateway.activeRelease.Load().(string); active != "" {
+		t.Fatalf("live dev session promoted activeRelease to %s", active)
+	}
+	req, _ = http.NewRequest(http.MethodGet, gateway.Origin()+updatePath+"?workspace=1&notice=1", nil)
+	req.AddCookie(&http.Cookie{Name: "weq_remote_local", Value: secret})
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(after) != "" {
+		t.Fatalf("live dev session reported update banner candidate %q (status %d, err %v)", after, resp.StatusCode, err)
+	}
+}
+
+func TestFormalUpgradePromotesBaselineWithoutReportingStaleCache(t *testing.T) {
+	dir := t.TempDir()
+	if err := SetWebCacheDirectory(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ClearWebCache()
+		sharedWebAssets.Lock()
+		sharedWebAssets.directory = ""
+		sharedWebAssets.Unlock()
+	})
+	token, secret := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	prev := strings.Repeat("1", 64)
+	relDir := releaseDirectoryAt(dir, token)
+	if err := os.MkdirAll(filepath.Join(relDir, prev), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, "current"), []byte(prev), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, prev, "index.html"), []byte("<html>old</html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const assetB = "/assets/app-B1234567.js"
+	const assetC = "/assets/app-C1234567.js"
+	shellB := `<html><head>` + offlineMarker + `<meta name="weq-offline-code" content='{"version":1,"waitForWorkspace":true,"resources":[{"path":"` + assetB + `"}]}'></head></html>`
+	shellC := `<html><head>` + offlineMarker + `<meta name="weq-offline-code" content='{"version":1,"waitForWorkspace":true,"resources":[{"path":"` + assetC + `"}]}'></head></html>`
+	versionB := fmt.Sprintf("%x", sha256.Sum256([]byte(shellB)))
+	versionC := fmt.Sprintf("%x", sha256.Sum256([]byte(shellC)))
+	var current atomic.Value
+	current.Store(shellB)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, current.Load().(string))
+		case assetB, assetC, "/startup-theme.js":
+			w.Header().Set("Content-Type", "text/javascript")
+			fmt.Fprintln(w, "export const ok = true;")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	gateway, err := Open(token, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	target, _ := url.Parse(upstream.URL)
+	gateway.AttachStartup(target, &http.Transport{}, versionB)
+	get := func(path string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, gateway.Origin()+path, nil)
+		req.AddCookie(&http.Cookie{Name: "weq_remote_local", Value: secret})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %q %v", path, resp.StatusCode, body, err)
+		}
+		return string(body)
+	}
+	// First response while activeRelease is empty must NOT expose stale previous build A.
+	if got := get(updatePath + "?workspace=1&notice=1"); got != "" {
+		t.Fatalf("first formal upgrade notice = %q, want empty", got)
+	}
+	// Once B is cached, activeRelease promotes to B so the waiter learns baseline B (not A).
+	if got := get(updatePath + "?workspace=1&notice=1&since="); got != versionB {
+		t.Fatalf("promoted baseline = %q, want %q", got, versionB)
+	}
+	// A subsequent upgrade B -> C must notify C.
+	current.Store(shellC)
+	gateway.SetUpstreamRelease(versionC)
+	if got := get(updatePath + "?workspace=1&notice=1&since=" + versionB); got != versionC {
+		t.Fatalf("upgrade candidate = %q, want %q", got, versionC)
+	}
 }
 
 func TestOfflineReleaseAllowsMissingOptionalThemeAndNestedFontAssets(t *testing.T) {

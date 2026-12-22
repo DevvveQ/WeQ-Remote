@@ -182,7 +182,13 @@ func (g *Gateway) serveReleaseVersion(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 旧网页会对版本变化直接重载，只向新版监听器报告已备好的候选。
-	latest := g.release
+	// 直连电脑在线页面（activeRelease 为空）时后台拉取只用于备缓存，不能把旧缓存误报为更新候选。
+	latest := func() string {
+		if g.activeRelease.Load().(string) == "" {
+			return ""
+		}
+		return g.release()
+	}
 	if query.Get("notice") != "1" {
 		latest = func() string { return g.activeRelease.Load().(string) }
 	}
@@ -490,11 +496,18 @@ func (g *Gateway) refreshRelease(target *url.URL, transport *http.Transport, cod
 	}
 	g.currentRelease.Store(version)
 	active := g.activeRelease.Load().(string)
-	if manual || active == "" {
+	notify := active != ""
+	if manual || (active == "" && (!g.liveUnversioned || expected != "")) {
 		g.activeRelease.Store(version)
+		notify = true
+		if manual {
+			g.liveUnversioned = false
+		}
 	}
-	close(g.releaseChanged)
-	g.releaseChanged = make(chan struct{})
+	if notify {
+		close(g.releaseChanged)
+		g.releaseChanged = make(chan struct{})
+	}
 	entries, _ := os.ReadDir(g.releases)
 	for _, entry := range entries {
 		if entry.IsDir() && entry.Name() != version && entry.Name() != previous && entry.Name() != active {
@@ -511,6 +524,7 @@ func (g *Gateway) activateReload(routeDone chan struct{}, version string) bool {
 		return false
 	}
 	g.activeRelease.Store(version)
+	g.liveUnversioned = version == ""
 	return true
 }
 
