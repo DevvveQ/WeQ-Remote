@@ -315,7 +315,6 @@ public final class MainActivity extends Activity {
                 controller.setSystemBarsAppearance(dark ? 0 : mask, mask);
             }
         }
-        if (!BuildConfig.TESTING) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         invitation.setSaveEnabled(false);
         if (getIntent().getData() != null) invitation.setText(getIntent().getData().toString());
         if (testControl != null) { invitation.setText(getIntent().getStringExtra("test_invitation")); enabled = true; }
@@ -2314,12 +2313,22 @@ public final class MainActivity extends Activity {
             renderSetupProgress();
         } else if ("ready".equals(state) || "action-required".equals(state)) showWebPage();
         else if ("error".equals(state)) {
-            // 旧网页用文案区分资源与渲染异常；有具体诊断的其他消息仍原样显示。
+            // 旧网页用文案区分资源与渲染异常；保留真实诊断、控制台摘要与 WebView 版本以便排查。
             if ("WeQ 界面资源加载失败，自动重试一次后仍未成功，请检查电脑与网络后重试。".equals(message)) {
                 failWebLoad(FailureKind.WEB_LOAD, "网页资源自动重试后仍未加载完成。");
             } else {
+                StringBuilder detail = new StringBuilder();
                 boolean hasDetail = message != null && !message.isEmpty() && !"WeQ 界面启动异常，请重新连接。".equals(message);
-                failWebLoad(FailureKind.WEB_STARTUP, hasDetail ? message.substring(0, Math.min(message.length(), 500)) : webRecovery());
+                if (hasDetail) detail.append(message.substring(0, Math.min(message.length(), 450)));
+                if (webStartupProblem != null && !webStartupProblem.isEmpty()) {
+                    if (detail.length() == 0) detail.append(webStartupProblem);
+                    else if (!detail.toString().contains(webStartupProblem)) detail.append("\n").append(webStartupProblem);
+                }
+                if (detail.length() == 0) detail.append("WeQ 界面启动异常，请重新连接。");
+                String version = webViewVersion();
+                if (!version.isEmpty()) detail.append("\nWebView 版本：").append(version);
+                detail.append("\n").append(webRecovery());
+                failWebLoad(FailureKind.WEB_STARTUP, detail.toString());
             }
         }
     }
@@ -2400,12 +2409,18 @@ public final class MainActivity extends Activity {
         boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         return dark ? Color.rgb(18, 20, 22) : Color.rgb(245, 247, 247);
     }
+    private String webViewVersion() {
+        try {
+            android.content.pm.PackageInfo info = android.webkit.WebView.getCurrentWebViewPackage();
+            return info == null || info.versionName == null ? "" : info.versionName;
+        } catch (Exception e) { return ""; }
+    }
     // Chromium 136 起全屏 WebView 可以把系统栏安全区透传给网页的 env(safe-area-inset-*).
     private boolean webViewHandlesSafeArea() {
         try {
-            android.content.pm.PackageInfo info = android.webkit.WebView.getCurrentWebViewPackage();
-            if (info == null || info.versionName == null) return false;
-            return Integer.parseInt(info.versionName.split("\\.")[0]) >= 136;
+            String version = webViewVersion();
+            if (version.isEmpty()) return false;
+            return Integer.parseInt(version.split("\\.")[0]) >= 136;
         } catch (Exception e) { return false; }
     }
     void receiveWebKeyboardManaged(android.webkit.WebView page, boolean managed) {

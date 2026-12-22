@@ -17,6 +17,10 @@ public final class WebStartupTest {
         String sensitive = "Uncaught TypeError: private-token private-message";
         check(WebStartup.consoleProblem(sensitive).contains("脚本异常"));
         check(!WebStartup.consoleProblem(sensitive).contains("private"));
+        String missingApi = "Uncaught TypeError: toasts.toReversed is not a function";
+        check(WebStartup.consoleProblem(missingApi).contains("脚本异常"));
+        check(WebStartup.consoleProblem(missingApi).contains("WebView"));
+        check(!WebStartup.consoleProblem(missingApi).contains("toasts"));
         check(WebStartup.consoleProblem("a harmless application log") == null);
         check(WebStartup.consoleProblem(null) == null);
         check(WebStartup.resourceProblem("/assets/index-test.js", 404).contains("HTTP 404"));
