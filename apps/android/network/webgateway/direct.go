@@ -23,11 +23,16 @@ import (
 
 const directPath = "/_weq-remote-local/direct"
 const directType = "application/x-weq-direct+json"
+const directVersion = "2"
 const directLimit = 4 << 30
+const c2cFileHost = "grouptalk.c2c.qq.com"
+const c2cFilePath = "/qqdownloadftnv5"
 
 var filePath = regexp.MustCompile("^/ftn_handler/[a-fA-F0-9]+/$")
+var flashPicPath = regexp.MustCompile("^/offpic_new//\\d+-\\d+-[0-9A-Fa-f]{32}/(?:0|198|720)$")
 var byteRange = regexp.MustCompile("^bytes=([0-9]+)-([0-9]*)$")
 var contentRange = regexp.MustCompile("^bytes ([0-9]+)-([0-9]+)/([0-9]+)$")
+var silkMagic = []byte("#!SILK_V3")
 var invalidDirect = errors.New("direct media unavailable")
 
 type directSource struct {
@@ -38,39 +43,82 @@ type directSource struct {
 }
 
 func (s directSource) limit() int64 {
-	if s.Kind == "image" {
+	if s.Kind == "image" || s.Kind == "voice" {
 		return 64 << 20
 	}
 	return directLimit
 }
 
-func (s directSource) allowed() bool {
-	u, err := url.Parse(s.URL)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Host != u.Hostname() || u.Fragment != "" || u.RawPath != "" || s.Size < 0 || s.Size > s.limit() {
+func albumHostAllowed(host, kind string) bool {
+	if kind == "video" {
+		return strings.HasSuffix(host, ".photo.qq.com") || strings.HasSuffix(host, ".video.qq.com")
+	}
+	if kind != "image" {
 		return false
 	}
-	if (s.Kind == "file" || s.Kind == "flash") && (u.Host == "ftn.qq.com" || strings.HasSuffix(u.Host, ".ftn.qq.com")) && filePath.MatchString(u.Path) {
-		return true
+	return host == "imgcache.qq.com" ||
+		host == "p.qpic.cn" ||
+		strings.HasSuffix(host, ".qpic.cn") ||
+		host == "photo.store.qq.com" ||
+		strings.HasSuffix(host, ".photo.store.qq.com") ||
+		strings.HasSuffix(host, ".gtimg.com") ||
+		strings.HasSuffix(host, ".qzone.qq.com") ||
+		strings.HasSuffix(host, ".myqcloud.com")
+}
+
+func singleValueQuery(raw string) (url.Values, bool) {
+	if raw == "" {
+		return nil, false
 	}
-	if u.Path != "/download" || u.RawQuery == "" {
-		return false
-	}
-	if s.Kind == "flash" {
-		return u.Host == "multimedia.qfile.qq.com" || u.Host == "multimedia.nt.qq.com.cn"
-	}
-	if u.Host != "multimedia.nt.qq.com.cn" || (s.Kind != "image" && s.Kind != "video") {
-		return false
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil || q.Get("fileid") == "" || q.Get("rkey") == "" {
-		return false
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil, false
 	}
 	for _, values := range q {
 		if len(values) != 1 {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return q, true
+}
+
+func isSilkHeader(sample []byte) bool {
+	if bytes.HasPrefix(sample, silkMagic) {
+		return true
+	}
+	return len(sample) >= 1+len(silkMagic) && bytes.Equal(sample[1:1+len(silkMagic)], silkMagic)
+}
+
+func (s directSource) allowed() bool {
+	u, err := url.Parse(s.URL)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host != u.Hostname() || u.Fragment != "" || (u.RawPath != "" && u.RawPath != u.Path) || s.Size < 0 || s.Size > s.limit() {
+		return false
+	}
+	host := strings.ToLower(u.Host)
+	if (s.Kind == "file" || s.Kind == "flash") && (host == "ftn.qq.com" || strings.HasSuffix(host, ".ftn.qq.com")) && filePath.MatchString(u.Path) {
+		return true
+	}
+	if s.Kind == "file" && host == c2cFileHost && u.Path == c2cFilePath {
+		q, ok := singleValueQuery(u.RawQuery)
+		return ok && q.Get("rkey") != "" && q.Get("isthumb") == "0"
+	}
+	if s.Kind == "image" && host == "c2cpicdw.qpic.cn" && strings.HasPrefix(u.Path, "/offpic_new/") {
+		return u.RawQuery == "" && flashPicPath.MatchString(u.Path)
+	}
+	if u.Path == "/download" && (host == "multimedia.nt.qq.com.cn" || (s.Kind == "flash" && host == "multimedia.qfile.qq.com")) {
+		if s.Kind == "flash" {
+			return u.RawQuery != ""
+		}
+		if s.Kind != "image" && s.Kind != "video" && s.Kind != "voice" {
+			return false
+		}
+		q, ok := singleValueQuery(u.RawQuery)
+		return ok && q.Get("fileid") != "" && q.Get("rkey") != ""
+	}
+	if s.Kind == "image" || s.Kind == "video" {
+		return albumHostAllowed(host, s.Kind)
+	}
+	return false
 }
 
 // Separate transport: never inherit the desktop tunnel, authorization or WebView cookies.
@@ -149,6 +197,10 @@ func (s directSource) fetch(ctx context.Context, requested string, net http.Roun
 				ok = ok && len(sample) >= 12 && bytes.Equal(sample[4:8], []byte("ftyp"))
 			}
 			typ = "video/mp4"
+		case "voice":
+			// QQ NTV2 语音响应常把 SILK 正文标成 audio/mp3，以文件头（含单字节标志位）为准。
+			ok = ok && isSilkHeader(sample)
+			typ = "application/octet-stream"
 		}
 	}
 	if !ok {
@@ -157,6 +209,8 @@ func (s directSource) fetch(ctx context.Context, requested string, net http.Roun
 	}
 	if s.Kind == "video" {
 		typ = "video/mp4"
+	} else if s.Kind == "voice" {
+		typ = "application/octet-stream"
 	}
 	headers := make(http.Header)
 	headers.Set("Content-Type", typ)
@@ -179,8 +233,35 @@ func (s directSource) fetch(ctx context.Context, requested string, net http.Roun
 
 type directTransport struct{ base, cdn http.RoundTripper }
 
+func directKindAllowed(req *http.Request, kind string) bool {
+	switch req.URL.Path {
+	case "/_media/pic", "/_media/flashpic":
+		return kind == "image"
+	case "/_media/video", "/_media/album":
+		return kind == "image" || kind == "video"
+	case "/_media/ptt":
+		return req.URL.Query().Get("format") == "raw" && kind == "voice"
+	default:
+		return false
+	}
+}
+
+func directEligibleRequest(req *http.Request) bool {
+	if req.Method != "GET" {
+		return false
+	}
+	switch req.URL.Path {
+	case "/_media/pic", "/_media/video", "/_media/flashpic", "/_media/album":
+		return true
+	case "/_media/ptt":
+		return req.URL.Query().Get("format") == "raw"
+	default:
+		return false
+	}
+}
+
 func (t directTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method != "GET" || (req.URL.Path != "/_media/pic" && req.URL.Path != "/_media/video") {
+	if !directEligibleRequest(req) {
 		return t.base.RoundTrip(req)
 	}
 	probe := req.Clone(req.Context())
@@ -193,10 +274,10 @@ func (t directTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var src directSource
 	err = json.NewDecoder(io.LimitReader(res.Body, 16384)).Decode(&src)
 	res.Body.Close()
-	if err == nil && (src.Kind == "image" || (src.Kind == "video" && req.URL.Path == "/_media/video")) {
+	if err == nil && directKindAllowed(req, src.Kind) {
 		if media, e := src.fetch(req.Context(), req.Header.Get("Range"), t.cdn); e == nil {
 			media.Request = req
-			if scope := res.Header.Get("X-WeQ-Cache-Scope"); scope != "" {
+			if scope := res.Header.Get("X-WeQ-Cache-Scope"); scope != "" && req.URL.Path != "/_media/flashpic" {
 				media.Header.Set("X-WeQ-Cache-Scope", scope)
 				media.Header.Set("Cache-Control", "private, no-cache")
 			}
@@ -246,6 +327,7 @@ func (g *Gateway) serveDirect(w http.ResponseWriter, r *http.Request, cdn http.R
 	}
 	if r.Method == "HEAD" {
 		w.Header().Set("X-WeQ-Direct", "1")
+		w.Header().Set("X-WeQ-Direct-Version", directVersion)
 		w.WriteHeader(204)
 		return
 	}
@@ -300,6 +382,11 @@ func (g *Gateway) serveDirect(w http.ResponseWriter, r *http.Request, cdn http.R
 		ext := map[string]string{"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp", "video/mp4": ".mp4"}[res.Header.Get("Content-Type")]
 		if ext != "" {
 			name = strings.TrimSuffix(name, path.Ext(name)) + ext
+		}
+	} else if src.Kind == "voice" {
+		ext := strings.ToLower(path.Ext(name))
+		if ext != ".amr" && ext != ".silk" {
+			name = strings.TrimSuffix(name, path.Ext(name)) + ".amr"
 		}
 	}
 	var key [16]byte

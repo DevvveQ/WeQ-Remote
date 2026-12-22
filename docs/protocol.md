@@ -77,8 +77,8 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 
 「Remote 直连 QQ 服务器」沿用电脑上的共享设置。省流量限制生效、电脑已有文件或版本不支持时，沿用原媒体与下载流程。现有缩略图桥保留 2 MiB 上限。
 
-- 新版手机本机网关对聊天图片和视频 GET 加 `X-WeQ-Direct: 1`。电脑查缓存后可返回不缓存的 `application/x-weq-direct+json`，含 `kind` 和临时 `url`。网关只向网页提供媒体正文，保留账号缓存范围。视频按原请求核对单段 Range 与 206。取件或首段校验失败时去掉协商头重试电脑一次。已开始播放后中断需要重新加载。
-- 保存前网页用同源 HEAD `/_weq-remote-local/direct` 探测，只有 204 且带 `X-WeQ-Direct: 1` 才向电脑取链。POST 同一路径，JSON 包含 `kind`（image、video、file、flash）、`name`、`url` 和可选字节数 `size`。仅接受指定 QQ HTTPS 下载域名与路径，不转发网页凭据、不跟随跳转。要求正数 Content-Length，图片上限 64 MiB，其余 4 GiB。未支持的节点、未知长度和校验失败交回电脑。
+- 新版手机本机网关对聊天图片、视频、闪照（`/_media/flashpic`）、空间／群相册（`/_media/album`）以及原件语音（`/_media/ptt?format=raw`）GET 加 `X-WeQ-Direct: 1`；普通 WAV 语音播放不协商。电脑查缓存后可返回不缓存的 `application/x-weq-direct+json`，含 `kind`（`image`、`video`、`voice`）和临时 `url`。网关只向网页提供媒体正文，闪照不落手机磁盘缓存，视频按原请求核对单段 Range 与 206 并补齐 `Accept-Ranges: bytes`，语音按 `#!SILK_V3` 文件头（允许单字节标志位）校验并转为 `application/octet-stream`。取件或首段校验失败时去掉协商头重试电脑一次。已开始播放后中断需要重新加载。
+- 保存前网页用同源 HEAD `/_weq-remote-local/direct` 探测，只有 204 且带 `X-WeQ-Direct: 1` 才向电脑取链；第二批来源（闪照、相册、SILK 语音原件、`grouptalk.c2c.qq.com` 私聊文件）另要求响应头 `X-WeQ-Direct-Version: 2`（旧网关缺省按 1 处理）。POST 同一路径，JSON 包含 `kind`（`image`、`video`、`file`、`flash`、`voice`）、`name`、`url` 和可选字节数 `size`。仅接受指定 QQ HTTPS 下载域名与路径（含闪照双斜杠 `c2cpicdw.qpic.cn/offpic_new//.../{0,198,720}`、相册图片/视频域名、以及 `grouptalk.c2c.qq.com/qqdownloadftnv5` 含 `rkey` 与 `isthumb=0` 的私聊文件），不转发网页凭据、不跟随跳转。要求正数 Content-Length，图片和语音上限 64 MiB，其余 4 GiB。未支持的节点、未知长度和校验失败交回电脑。
 - 网关流式写入临时文件，完整后返回 `{id,name}`。同一连接最多三项准备中或待领取文件，五分钟内凭 32 位小写十六进制 ID 在 `/_weq-remote-local/direct/<id>` 取一次。iOS 沿用系统分享，Android 由 `weqRemoteLinks.saveDirectFile(id,name)` 先选位置再取件，取消时 DELETE 释放。断开时清理。直连成功不建立电脑导出任务，系统选择器打开不等于已保存。
 
 ### HTTP 页面设备采集
