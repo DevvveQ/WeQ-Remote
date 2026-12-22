@@ -7,7 +7,7 @@ WeQ Remote 是 WeQ 的 iOS／Android 客户端。手机负责扫码、连接和�
 - **Android 8.0 及以上**使用 arm64 APK。覆盖安装要求新旧 APK 的签名一致。
 - **iOS 17 及以上**使用真机 arm64 IPA。发布的 IPA 为未签名包，安装前须正确签名 App 与内嵌 Framework。
 
-下载 [GitHub 最新正式版](https://github.com/weq-devs/WeQ-Remote/releases/latest)。当前开发内容见 [更新记录](CHANGELOG.md)。
+下载 [GitHub 最新正式版](https://github.com/DevvveQ/WeQ-Remote/releases/latest)。当前开发内容见 [更新记录](CHANGELOG.md)。
 
 1. 在电脑的「设置 → 服务 → 手机连接」开启「允许 WeQ Remote 连接」，生成配对码。
 2. 手机扫码或粘贴配对链接，在电脑核对校验码并批准。后续可用已保存的授权连接。
