@@ -286,7 +286,10 @@ async function uploadAndSendOne({
         }
         const length = Math.min(blockSize, fileSize - offset);
         const buf = await readExact(handle, length, offset);
-        await putChunk(part.presigned_url, buf);
+        await withRetry(
+          () => putChunk(part.presigned_url, buf),
+          { ...retryOptions, sleep, log },
+        );
         const partMd5 = createHash('md5').update(buf).digest('hex');
         await withRetry(
           () => apiFetch(

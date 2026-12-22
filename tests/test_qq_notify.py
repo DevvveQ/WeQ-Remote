@@ -141,6 +141,7 @@ try {
     const puts = [];
     const logs = [];
     const sleeps = [];
+    let putFirstCalls = 0;
     let finishFirstCalls = 0;
 
     const fetchImpl = async (url, init) => {
@@ -186,15 +187,26 @@ try {
       { QQ_APPID: 'app_1', QQ_SECRET: secret, QQ_GROUP_OPENID: groupOpenid },
       {
         fetchImpl,
-        putChunk: async (url, buf) => { puts.push({ url, buf: Buffer.from(buf) }); },
+        putChunk: async (url, buf) => {
+          if (url === presigned1) {
+            putFirstCalls += 1;
+            if (putFirstCalls === 1) {
+              const err = new Error('COS PUT failed (503)');
+              err.status = 503;
+              throw err;
+            }
+          }
+          puts.push({ url, buf: Buffer.from(buf) });
+        },
         sleep: async (ms) => { sleeps.push(ms); },
         log: (line) => { logs.push(String(line)); },
       },
     );
     assert.equal(results.length, 1);
     assert.equal(results[0].id, `msg_${startIndex}`);
+    assert.equal(putFirstCalls, 2);
     assert.equal(finishFirstCalls, 2);
-    assert.deepEqual(sleeps, [1500]);
+    assert.deepEqual(sleeps, [1500, 1500]);
     assert.equal(puts.length, 2);
     assert.equal(Buffer.concat(puts.map((p) => p.buf)).equals(payload), true);
 
