@@ -189,6 +189,15 @@ func TestClearComputerCacheLeavesOtherComputerOfflineData(t *testing.T) {
 	})
 	first, second := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	version := strings.Repeat("c", 64)
+	storage := t.TempDir()
+	if err := SetWebStorageDirectory(storage); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		webStorage.Lock()
+		webStorage.directory = ""
+		webStorage.Unlock()
+	})
 	for _, token := range []string{first, second} {
 		assets := cachedWebTransport(nil, token).cache
 		if !writeWebAsset(assets.directory, "index", webAsset{body: []byte("code")}) {
@@ -203,6 +212,19 @@ func TestClearComputerCacheLeavesOtherComputerOfflineData(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		cache := newDataCache(release)
+		if err := os.MkdirAll(cache.dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cache.dir, strings.Repeat("d", 64)), []byte("payload"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cache.settings, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cache.settings, "limit"), []byte("268435456"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ClearComputerCache(directory, first)
 	if HasCachedRelease(directory, first) || !HasCachedRelease(directory, second) {
@@ -213,6 +235,20 @@ func TestClearComputerCacheLeavesOtherComputerOfflineData(t *testing.T) {
 	}
 	if _, ok := cachedWebTransport(nil, first).cache.load("index"); ok {
 		t.Fatal("forgotten computer's code cache was retained")
+	}
+	firstCache := newDataCache(releaseDirectoryAt(directory, first))
+	secondCache := newDataCache(releaseDirectoryAt(directory, second))
+	if _, err := os.Stat(firstCache.dir); !os.IsNotExist(err) {
+		t.Fatalf("forgotten computer's data cache was retained: %v", err)
+	}
+	if _, err := os.Stat(firstCache.settings); !os.IsNotExist(err) {
+		t.Fatalf("forgotten computer's data settings were retained: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(secondCache.dir, strings.Repeat("d", 64))); err != nil {
+		t.Fatalf("forgetting one computer removed the other data cache: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(secondCache.settings, "limit")); err != nil {
+		t.Fatalf("forgetting one computer removed the other data settings: %v", err)
 	}
 }
 

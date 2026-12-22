@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -77,10 +78,20 @@ func ClearComputerCache(directory, token string) {
 		sharedWebAssets.cache = nil
 		sharedWebAssets.identity = [32]byte{}
 	}
+	releaseDir := releaseDirectoryAt(directory, token)
+	hash := filepath.Base(releaseDir)
+	dataDir := filepath.Join(directory, "data", hash)
+	webStorage.Lock()
+	storage := webStorage.directory
+	webStorage.Unlock()
 	webAssetDiskWrites.Lock()
 	defer webAssetDiskWrites.Unlock()
 	clearWebAssetFiles(webAssetDirectory(directory, identity))
-	clearWebAssetFiles(releaseDirectoryAt(directory, token))
+	clearWebAssetFiles(releaseDir)
+	clearWebAssetFiles(dataDir)
+	if storage != "" {
+		clearWebAssetFiles(filepath.Join(storage, "data-settings", hash))
+	}
 }
 
 type webAssetTransport struct {
