@@ -29,13 +29,17 @@ class AndroidStartupTests(unittest.TestCase):
 
     def test_multi_route_updates_network_label(self):
         source = (SOURCE / 'MainActivity.java').read_text()
-        start = source.split('private void startMulti(', 1)[1].split('private void updateConnection(', 1)[0]
+        start = source.split('private void startMulti(String routes, String pin, String token, boolean useEmbedded, boolean pinRoute,', 1)[1].split('private void updateConnection(', 1)[0]
         self.assertIn('boolean embedded = client.usesEmbeddedNetwork();', start)
-        self.assertIn('connectionRoute = embedded ? "内嵌 Tailscale" : "系统网络（HTTPS）"', start)
+        self.assertIn('String actual = client.activeEndpoint();', start)
+        self.assertIn('connectionRoute = activeEndpoint != null ? Invitation.routeKind(activeEndpoint) : (embedded ? "内嵌 Tailscale" : "系统网络（HTTPS）");', start)
         self.assertIn('networkState.setText(embedded ? "Tailscale：已连接" : "Tailscale：未使用（系统网络）")', start)
         self.assertLess(start.index('client.connectRoutes();'), start.index('boolean embedded ='))
-        # 网络状态在 worker 读取，UI 回调使用快照，避免在主线程查询 Go 客户端。
-        self.assertLess(start.index('boolean embedded ='), start.index('main.post(', start.index('client.connectRoutes();')))
+        self.assertLess(start.index('client.connectRoutes();'), start.index('String actual ='))
+        # 网络状态和实际端点都在 worker 读取，UI 回调使用快照，避免在主线程查询 Go 客户端。
+        post_index = start.index('main.post(', start.index('client.connectRoutes();'))
+        self.assertLess(start.index('boolean embedded ='), post_index)
+        self.assertLess(start.index('String actual ='), post_index)
 
     def test_bridge_reads_early_state_and_later_events_without_duplicate_listeners(self):
         source = (SOURCE / 'WebFeatures.java').read_text()
