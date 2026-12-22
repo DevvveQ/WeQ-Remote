@@ -85,12 +85,17 @@ final class WebFeatures extends WebChromeClient {
             return new String(output.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         } catch (java.io.IOException ignored) { return ""; }
     }
+    private void releaseDirectFile(String url) {
+        String prefix = origin + "/_weq-remote-local/direct/";
+        if (closed || url == null || !url.startsWith(prefix) || !url.substring(prefix.length()).matches("[0-9a-f]{32}")) return;
+        view.evaluateJavascript("fetch(" + org.json.JSONObject.quote(url) + ",{method:'DELETE'}).catch(()=>{})", null);
+    }
     private void selectDestination(String mime, String name) {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType(mime == null || mime.isEmpty() ? "application/octet-stream" : mime)
             .putExtra(Intent.EXTRA_TITLE, WebAccess.fileName(name));
         try { activity.startActivityForResult(intent, SAVE); }
-        catch (RuntimeException error) { clearPendingBlob(); downloadURL = null; downloadCookie = null; message("无法打开文件保存位置"); }
+        catch (RuntimeException error) { clearPendingBlob(); releaseDirectFile(downloadURL); downloadURL = null; downloadCookie = null; message("无法打开文件保存位置"); }
     }
     private synchronized void beginBlob(String url, String mime, String name) {
         try {
@@ -110,6 +115,18 @@ final class WebFeatures extends WebChromeClient {
         blobToken = null; blobOffset = 0;
     }
     public final class ExternalLinks {
+        // Open the picker before the one-shot GET. WebView's DownloadListener may already have read the response.
+        @android.webkit.JavascriptInterface public void saveDirectFile(String id, String name) {
+            if (id == null || !id.matches("[0-9a-f]{32}") || name == null) return;
+            activity.runOnUiThread(() -> {
+                if (closed || !WebAccess.sameOrigin(origin, view.getUrl())) return;
+                if (saving || downloadURL != null) { releaseDirectFile(origin + "/_weq-remote-local/direct/" + id); message("请先完成正在保存的文件"); return; }
+                downloadURL = origin + "/_weq-remote-local/direct/" + id;
+                downloadCookie = CookieManager.getInstance().getCookie(downloadURL);
+                selectDestination("application/octet-stream", name);
+            });
+        }
+
         @android.webkit.JavascriptInterface public boolean supportsDressImages() { return true; }
 
         @android.webkit.JavascriptInterface public boolean supportsBinaryImages() { return imageGateway != null; }
@@ -434,6 +451,7 @@ final class WebFeatures extends WebChromeClient {
             saving = true;
             downloads.execute(() -> save(url, cookie, destination, blob));
         } else if (blob != null) blob.delete();
+        else releaseDirectFile(url);
         return true;
     }
     private void save(String url, String cookie, Uri destination, java.io.File blob) {

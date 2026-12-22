@@ -72,6 +72,14 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 - 二进制能力标记为 iOS `window.weqRemoteBinaryImages === true` 或 Android `weqRemoteLinks.supportsBinaryImages()`。iOS 传 `{id,url}`，Android 调用 `loadQqImageBinary(id,url)`，成功返回 `{path}`。当前环回来源一次性 GET `/_weq-remote-local/image/<id>`，ID 为 32 个小写十六进制字符。最多暂存及交付四张，5 秒未读或关闭连接时释放。旧页面与旧壳继续支持 Base64。
 - 装扮能力标记为 iOS `window.weqRemoteDressImages === true` 或 Android `weqRemoteLinks.supportsDressImages()`。仅允许 `tianquan.gtimg.cn` 的 `card/item`、`faceAddon/item` 图片，排除默认款、带参数地址、视频和资源包。能力缺失时由电脑提供对应资源。
 
+### Remote 直连 QQ 服务器
+
+「Remote 直连 QQ 服务器」沿用电脑上的共享设置。省流量限制生效、电脑已有文件或版本不支持时，沿用原媒体与下载流程。现有缩略图桥保留 2 MiB 上限。
+
+- 新版手机本机网关对聊天图片和视频 GET 加 `X-WeQ-Direct: 1`。电脑查缓存后可返回不缓存的 `application/x-weq-direct+json`，含 `kind` 和临时 `url`。网关只向网页提供媒体正文，保留账号缓存范围。视频按原请求核对单段 Range 与 206。取件或首段校验失败时去掉协商头重试电脑一次。已开始播放后中断需要重新加载。
+- 保存前网页用同源 HEAD `/_weq-remote-local/direct` 探测，只有 204 且带 `X-WeQ-Direct: 1` 才向电脑取链。POST 同一路径，JSON 包含 `kind`（image、video、file、flash）、`name`、`url` 和可选字节数 `size`。仅接受指定 QQ HTTPS 下载域名与路径，不转发网页凭据、不跟随跳转。要求正数 Content-Length，图片上限 64 MiB，其余 4 GiB。未支持的节点、未知长度和校验失败交回电脑。
+- 网关流式写入临时文件，完整后返回 `{id,name}`。同一连接最多三项准备中或待领取文件，五分钟内凭 32 位小写十六进制 ID 在 `/_weq-remote-local/direct/<id>` 取一次。iOS 沿用系统分享，Android 由 `weqRemoteLinks.saveDirectFile(id,name)` 先选位置再取件，取消时 DELETE 释放。断开时清理。直连成功不建立电脑导出任务，系统选择器打开不等于已保存。
+
 ### HTTP 页面设备采集
 
 iOS 在当前 HTTP 主文档提供 `window.weqRemoteMedia`，HTTPS 继续用 `getUserMedia`。

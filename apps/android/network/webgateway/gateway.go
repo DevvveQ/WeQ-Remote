@@ -16,6 +16,8 @@ import (
 )
 
 type Gateway struct {
+	directActive        int
+	directFiles         map[string]*directFile
 	server              *http.Server
 	listener            net.Listener
 	addr                string
@@ -268,6 +270,11 @@ func (g *Gateway) detachLocked() {
 	if g.routeDone == nil {
 		return
 	}
+	for _, f := range g.directFiles {
+		f.timer.Stop()
+		f.file.Close()
+	}
+	g.directFiles = nil
 	close(g.routeDone)
 	g.routeDone = nil
 	g.proxy = nil
@@ -332,7 +339,7 @@ func (g *Gateway) attachRelease(target *url.URL, transport http.RoundTripper, ve
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	g.code = cachedWebTransport(transport, g.token)
 	g.code.transfers = newWebAssetTransfers(g.code)
-	proxy.Transport = g.code
+	proxy.Transport = directTransport{g.code, qqTransport}
 	proxy.ModifyResponse = func(response *http.Response) error {
 		g.confirmWorkspaceDocument(response, routeDone)
 		if g.cache != nil {
@@ -410,6 +417,10 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 	if g.cache != nil && (r.URL.Path == dataCachePath || strings.HasPrefix(r.URL.Path, dataCachePath+"/")) {
 		g.secure(w.Header())
 		g.cache.serve(w, r)
+		return
+	}
+	if r.URL.Path == directPath || strings.HasPrefix(r.URL.Path, directPath+"/") {
+		g.serveDirect(w, r, qqTransport)
 		return
 	}
 	if id, found := strings.CutPrefix(r.URL.Path, imagePath); found {
