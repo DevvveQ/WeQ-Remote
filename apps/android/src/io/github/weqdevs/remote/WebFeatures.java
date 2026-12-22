@@ -234,6 +234,15 @@ final class WebFeatures extends WebChromeClient {
                     ((MainActivity) activity).receiveWebMenuReady(view, revision, ready);
             });
         }
+        @android.webkit.JavascriptInterface public boolean supportsNativeKeyboard() {
+            return android.os.Build.VERSION.SDK_INT >= 30;
+        }
+        @android.webkit.JavascriptInterface public void keyboardManaged(boolean managed) {
+            activity.runOnUiThread(() -> {
+                if (!closed && WebAccess.sameOrigin(origin, view.getUrl()) && activity instanceof MainActivity)
+                    ((MainActivity) activity).receiveWebKeyboardManaged(view, managed);
+            });
+        }
         @android.webkit.JavascriptInterface public void connectionFailed() {
             activity.runOnUiThread(() -> {
                 if (!closed && WebAccess.sameOrigin(origin, view.getUrl()) && activity instanceof MainActivity)
@@ -316,11 +325,20 @@ final class WebFeatures extends WebChromeClient {
         if (!closed && WebAccess.sameOrigin(origin, view.getUrl()))
             view.evaluateJavascript("window.dispatchEvent(new Event('weq-remote-theme-accent'));", null);
     }
+    void updateKeyboard(String phase, double heightCss, double targetCss, double safeBottomCss) {
+        if (closed || !WebAccess.sameOrigin(origin, view.getUrl())) return;
+        String safePhase = "start".equals(phase) || "progress".equals(phase) || "end".equals(phase) ? phase : "settle";
+        String script = String.format(java.util.Locale.ROOT,
+            "window.weqRemoteKeyboard={phase:'%s',height:%.2f,target:%.2f,durationMs:0,easing:'',safeBottom:%.2f};window.dispatchEvent(new Event('weq-remote-keyboard'));",
+            safePhase, Math.max(0, heightCss), Math.max(0, targetCss), Math.max(0, safeBottomCss));
+        view.evaluateJavascript(script, null);
+    }
     void observeStartup() {
         if (activity instanceof MainActivity) networkCost(((MainActivity) activity).networkCostJSON());
         if (!connectionObserver.isEmpty()) view.evaluateJavascript(connectionObserver, null);
         if (!resourceObserver.isEmpty()) view.evaluateJavascript(resourceObserver, null);
         if (closed) return;
+        if (!closed) view.evaluateJavascript("window.weqRemoteKeyboard=window.weqRemoteKeyboard||{phase:'settle',height:0,target:0,durationMs:0,easing:''};", null);
         view.evaluateJavascript("(function(){function report(){var s=window.weqRemoteStartup;if(s)weqRemoteLinks.startup(s.state,s.message||'');}if(!window.__weqStartupListener){window.__weqStartupListener=true;window.addEventListener('weq-remote-startup',report);}report();var d=window.weqRemoteDevelopmentResources;if(d)weqRemoteLinks.developmentResources(JSON.stringify(d));})()", null);
     }
     @Override public boolean onConsoleMessage(android.webkit.ConsoleMessage message) {

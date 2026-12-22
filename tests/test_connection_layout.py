@@ -14,6 +14,7 @@ class ConnectionLayoutTests(unittest.TestCase):
         source = (ANDROID / 'MainActivity.java').read_text()
         self.assertIn('WindowInsetsHelper.contentInsets(insets)', source)
         self.assertIn('WindowInsetsHelper.webInsets(insets)', source)
+        self.assertIn('WindowInsetsHelper.attachWebKeyboard(shell, insetWebView,', source)
         self.assertNotIn('WindowInsets.Type.', source)
 
     def test_details_are_in_menus_not_home_footer(self):
@@ -88,12 +89,44 @@ public @interface TargetApi { int value(); }''',
 public class Build { public static class VERSION { public static int SDK_INT; } }''',
             'android/graphics/Rect.java': '''package android.graphics;
 public class Rect {
- public final int left, top, right, bottom;
+ public int left, top, right, bottom;
+ public Rect() {}
  public Rect(int l, int t, int r, int b) { left=l; top=t; right=r; bottom=b; }
+ public void set(int l, int t, int r, int b) { left=l; top=t; right=r; bottom=b; }
 }''',
             'android/graphics/Insets.java': '''package android.graphics;
 public class Insets {
- public final int left=11, top=22, right=33, bottom=300;
+ public static final Insets NONE = new Insets(0, 0, 0, 0);
+ public final int left, top, right, bottom;
+ public Insets() { this(11, 22, 33, 300); }
+ public Insets(int l, int t, int r, int b) { left=l; top=t; right=r; bottom=b; }
+}''',
+            'android/util/DisplayMetrics.java': '''package android.util;
+public class DisplayMetrics { public float density = 3.0f; }''',
+            'android/content/res/Resources.java': '''package android.content.res;
+public class Resources { public android.util.DisplayMetrics getDisplayMetrics() { return new android.util.DisplayMetrics(); } }''',
+            'android/view/View.java': '''package android.view;
+public class View {
+ public interface OnApplyWindowInsetsListener { WindowInsets onApplyWindowInsets(View v, WindowInsets i); }
+ public android.content.res.Resources getResources() { return new android.content.res.Resources(); }
+ public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l) {}
+ public void setWindowInsetsAnimationCallback(WindowInsetsAnimation.Callback c) {}
+ public void setPadding(int l, int t, int r, int b) {}
+ public WindowInsets getRootWindowInsets() { return new WindowInsets(); }
+ public void requestApplyInsets() {}
+}''',
+            'android/view/WindowInsetsAnimation.java': '''package android.view;
+public class WindowInsetsAnimation {
+ public int getTypeMask() { return 2; }
+ public static final class Bounds { }
+ public abstract static class Callback {
+  public static final int DISPATCH_MODE_STOP = 0;
+  public Callback(int mode) {}
+  public void onPrepare(WindowInsetsAnimation animation) {}
+  public Bounds onStart(WindowInsetsAnimation animation, Bounds bounds) { return bounds; }
+  public WindowInsets onProgress(WindowInsets insets, java.util.List<WindowInsetsAnimation> running) { return insets; }
+  public void onEnd(WindowInsetsAnimation animation) {}
+ }
 }''',
             'android/view/WindowInsets.java': '''package android.view;
 public class WindowInsets {
@@ -101,8 +134,9 @@ public class WindowInsets {
  public int getSystemWindowInsetTop() { return 2; }
  public int getSystemWindowInsetRight() { return 3; }
  public int getSystemWindowInsetBottom() { return 4; }
+ public boolean isVisible(int mask) { return true; }
  public android.graphics.Insets getInsets(int mask) {
-  if (mask != 3 && mask != 7) throw new AssertionError("unexpected inset types");
+  if (mask != 1 && mask != 3 && mask != 5 && mask != 2 && mask != 7) throw new AssertionError("unexpected inset types: " + mask);
   requestedMask = mask;
   return new android.graphics.Insets();
  }
@@ -111,6 +145,12 @@ public class WindowInsets {
   public static int systemBars() { return 1; }
   public static int ime() { return 2; }
   public static int displayCutout() { return 4; }
+ }
+ public static class Builder {
+  public Builder(WindowInsets insets) {}
+  public Builder setInsets(int type, android.graphics.Insets insets) { return this; }
+  public Builder setVisible(int type, boolean visible) { return this; }
+  public WindowInsets build() { return new WindowInsets(); }
  }
 }''',
             'io/github/weqdevs/remote/InsetsProbe.java': '''package io.github.weqdevs.remote;
@@ -123,6 +163,10 @@ public class InsetsProbe {
   if (r.left != (modern ? 11 : 1) || r.top != (modern ? 22 : 2)
    || r.right != (modern ? 33 : 3) || r.bottom != (modern ? 300 : 4))
    throw new AssertionError("wrong insets");
+  WindowInsetsHelper.attachWebKeyboard(new android.view.View(), true, new WindowInsetsHelper.KeyboardBridge() {
+   public boolean isManaged() { return true; }
+   public void onKeyboard(String phase, double h, double t, double s) {}
+  });
   if (modern) {
    if (insets.requestedMask != 3) throw new AssertionError("content needs system bars and IME");
    WindowInsetsHelper.webInsets(insets);
@@ -146,12 +190,29 @@ public class InsetsProbe {
             for api in [30, 36]:
                 subprocess.run([*command, str(api)], check=True)
             for name in ['android/graphics/Insets.class', 'android/view/WindowInsets$Type.class',
-                         'io/github/weqdevs/remote/WindowInsetsHelper$Api30.class']:
-                (classes / name).unlink()
+                         'android/view/WindowInsets$Builder.class',
+                         'android/view/WindowInsetsAnimation.class',
+                         'android/view/WindowInsetsAnimation$Bounds.class',
+                         'android/view/WindowInsetsAnimation$Callback.class',
+                         'io/github/weqdevs/remote/WindowInsetsHelper$Api30.class',
+                         'io/github/weqdevs/remote/WindowInsetsHelper$Api30WebKeyboard.class',
+                         'io/github/weqdevs/remote/WindowInsetsHelper$Api30WebKeyboard$1.class']:
+                if (classes / name).exists():
+                    (classes / name).unlink()
             # 用只含旧方法的 WindowInsets 替换编译桩，而不只删除 Type。
             legacy = base / 'android/view/WindowInsets.java'
-            legacy.write_text(sources['android/view/WindowInsets.java'].split(' public android.graphics.Insets', 1)[0] + '}')
-            subprocess.run(['javac', '--release', '8', '-d', str(classes), str(legacy)], check=True)
+            legacy.write_text(sources['android/view/WindowInsets.java'].split(' public boolean isVisible', 1)[0] + '}')
+            legacy_view = base / 'android/view/View.java'
+            legacy_view.write_text('''package android.view;
+public class View {
+ public interface OnApplyWindowInsetsListener { WindowInsets onApplyWindowInsets(View v, WindowInsets i); }
+ public android.content.res.Resources getResources() { return new android.content.res.Resources(); }
+ public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l) {}
+ public void setPadding(int l, int t, int r, int b) {}
+ public WindowInsets getRootWindowInsets() { return new WindowInsets(); }
+ public void requestApplyInsets() {}
+}''')
+            subprocess.run(['javac', '--release', '8', '-cp', str(classes), '-d', str(classes), str(legacy), str(legacy_view)], check=True)
             for api in [26, 28, 29]:
                 subprocess.run([*command, str(api)], check=True)
 

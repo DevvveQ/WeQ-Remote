@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **软键盘开合过渡**：新增 `window.weqRemoteKeyboard` 桥接（配合新版 WeQ）。iOS 监听 `UIResponder` 键盘动画曲线并仅在键盘激活期间抑制 `WKWebView.scrollView` 自动偏移、过滤 iPadOS 浮空/分体键盘；Android API 30+ 通过 `WindowInsetsAnimation.Callback` 逐帧同步键盘与底部安全区（含 `displayCutout`）并消费 `ime` inset，旧网页保持兼容（Chromium `< 136` 下同样改为跟帧动画并避免重复扣除）。
 - 配合新版电脑端开启「Remote 直连 QQ 服务器」后，可直接查看聊天原图、视频与封面，保存群文件和闪传单文件。优先复用缓存，无法直连时由电脑提供。
 
 - 新增「连接方式与地址」页面：查看同一电脑的全部已保存地址（区分局域网、系统 Tailscale 与内嵌 Tailscale）、标注当前实际使用地址、并发探测耗时，并支持按电脑严格固定某条地址（连不上时不静默回退，支持一键切回自动选路）；切换地址时复用本机网关原地切换上游，不重载当前网页。

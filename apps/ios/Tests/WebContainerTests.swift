@@ -291,4 +291,40 @@ final class WebContainerTests: XCTestCase {
         XCTAssertEqual(script?.injectionTime, .atDocumentStart)
         XCTAssertEqual(script?.isForMainFrameOnly, true)
     }
+
+    @MainActor
+    func testKeyboardBridgeInjectsAtDocumentStartAndFiltersFloatingKeyboards() {
+        let session = RemoteWebSession(configuration: WKWebViewConfiguration(),
+                                       endpoint: URL(string: "https://192.168.1.8:7691")!)
+        defer { session.close() }
+        let script = session.view.configuration.userContentController.userScripts.first {
+            $0.source == RemoteWebSession.keyboardInitScript
+        }
+        XCTAssertNotNil(script)
+        XCTAssertEqual(script?.injectionTime, .atDocumentStart)
+        XCTAssertEqual(script?.isForMainFrameOnly, true)
+
+        let bounds = CGRect(x: 0, y: 0, width: 393, height: 852)
+        // 贴底全宽软键盘计算真实遮挡高度。
+        XCTAssertEqual(RemoteKeyboardController.keyboardOverlap(
+            viewBounds: bounds,
+            keyboardFrameInView: CGRect(x: 0, y: 516, width: 393, height: 336)
+        ), 336)
+        // 浮空/分体或已离屏键盘不挤压页面高度。
+        XCTAssertEqual(RemoteKeyboardController.keyboardOverlap(
+            viewBounds: bounds,
+            keyboardFrameInView: CGRect(x: 40, y: 400, width: 313, height: 240)
+        ), 0)
+        XCTAssertEqual(RemoteKeyboardController.keyboardOverlap(
+            viewBounds: bounds,
+            keyboardFrameInView: CGRect(x: 0, y: 860, width: 393, height: 336)
+        ), 0)
+        let ipadBounds = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        XCTAssertEqual(RemoteKeyboardController.keyboardOverlap(
+            viewBounds: ipadBounds,
+            keyboardFrameInView: CGRect(x: 350, y: 468, width: 320, height: 300)
+        ), 0)
+        XCTAssertEqual(RemoteKeyboardController.keyboardEasing(curve: 3), "linear")
+        XCTAssertEqual(RemoteKeyboardController.keyboardEasing(curve: 7), "cubic-bezier(0.25, 1, 0.5, 1)")
+    }
 }

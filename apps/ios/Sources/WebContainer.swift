@@ -269,10 +269,173 @@ private final class RemoteWindowLayoutHandler: NSObject, WKScriptMessageHandler 
     }
 }
 
+private final class RemoteKeyboardHandler: NSObject, WKScriptMessageHandler {
+    weak var owner: RemoteWebSession?
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, let owner, message.webView === owner.view,
+              let url = message.frameInfo.request.url,
+              RemoteWebPolicy.sameOrigin(url, endpoint: owner.endpoint),
+              let body = message.body as? String else { return }
+        if body == "managed" { owner.setKeyboardManaged(true) }
+        else if body == "unmanaged" { owner.setKeyboardManaged(false) }
+    }
+}
+
+private final class NotificationObserverBag {
+    private var tokens: [NSObjectProtocol] = []
+    func add(_ token: NSObjectProtocol) { tokens.append(token) }
+    func clear() {
+        for token in tokens { NotificationCenter.default.removeObserver(token) }
+        tokens.removeAll()
+    }
+    deinit { clear() }
+}
+
+/// 将 UIKit 键盘动画曲线与几何变化同步到网页，避免 WKWebView 内部整页滚动造成瞬移。
+@MainActor
+final class RemoteKeyboardController {
+    private weak var webView: WKWebView?
+    private let observers = NotificationObserverBag()
+    private var offsetObservation: NSKeyValueObservation?
+    private var resettingOffset = false
+    private(set) var managed = false
+    private(set) var currentOverlap: CGFloat = 0
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        let center = NotificationCenter.default
+        observers.add(center.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
+            let info = note.userInfo
+            let endFrame = (info?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+            let duration = (info?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0
+            let curve = (info?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.uintValue ?? 7
+            let isLocal = (info?[UIResponder.keyboardIsLocalUserInfoKey] as? NSNumber)?.boolValue ?? true
+            MainActor.assumeIsolated { self?.handleChange(endFrame: endFrame, duration: duration, curve: curve, isLocal: isLocal) }
+        })
+        observers.add(center.addObserver(forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
+            let info = note.userInfo
+            let endFrame = (info?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+            let isLocal = (info?[UIResponder.keyboardIsLocalUserInfoKey] as? NSNumber)?.boolValue ?? true
+            MainActor.assumeIsolated { self?.handleDidChange(endFrame: endFrame, isLocal: isLocal) }
+        })
+        observers.add(center.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] note in
+            let info = note.userInfo
+            let duration = (info?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0
+            let curve = (info?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.uintValue ?? 7
+            MainActor.assumeIsolated { self?.handleChange(endFrame: .zero, duration: duration, curve: curve, isLocal: true, forceZero: true) }
+        })
+        observers.add(center.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleDidChange(endFrame: .zero, isLocal: true, forceZero: true) }
+        })
+    }
+
+    static func keyboardOverlap(viewBounds: CGRect, keyboardFrameInView frame: CGRect) -> CGFloat {
+        guard viewBounds.height > 0, viewBounds.width > 0,
+              frame.height > 0, frame.width > 0,
+              frame.intersects(viewBounds),
+              // iPadOS 浮空/分体键盘不压缩整页可视高度。
+              frame.maxY >= viewBounds.maxY - 2,
+              frame.width >= viewBounds.width * 0.9 else { return 0 }
+        return min(viewBounds.height, max(0, viewBounds.maxY - frame.minY))
+    }
+
+    static func keyboardEasing(curve: UInt) -> String {
+        switch curve {
+        case 0: return "cubic-bezier(0.42, 0, 0.58, 1)"
+        case 1: return "cubic-bezier(0.42, 0, 1, 1)"
+        case 2: return "cubic-bezier(0, 0, 0.58, 1)"
+        case 3: return "linear"
+        default: return "cubic-bezier(0.25, 1, 0.5, 1)"
+        }
+    }
+
+    func setManaged(_ value: Bool) {
+        guard managed != value else { return }
+        managed = value
+        if value {
+            startSuppressingScrollOffset()
+            publish(phase: "settle", height: currentOverlap, target: currentOverlap, durationMs: 0, easing: "")
+        } else {
+            offsetObservation?.invalidate()
+            offsetObservation = nil
+        }
+    }
+
+    func close() {
+        offsetObservation?.invalidate()
+        offsetObservation = nil
+        observers.clear()
+        webView = nil
+    }
+
+    private func startSuppressingScrollOffset() {
+        guard offsetObservation == nil, let scrollView = webView?.scrollView else { return }
+        resetScrollOffsetIfNeeded(scrollView)
+        offsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] observed, _ in
+            MainActor.assumeIsolated { self?.resetScrollOffsetIfNeeded(observed, onlyWhenKeyboardActive: true) }
+        }
+    }
+
+    private func resetScrollOffsetIfNeeded(_ scrollView: UIScrollView, onlyWhenKeyboardActive: Bool = false) {
+        guard managed, !resettingOffset, abs(scrollView.zoomScale - 1) <= 0.01 else { return }
+        if onlyWhenKeyboardActive && currentOverlap <= 0 { return }
+        let offset = scrollView.contentOffset
+        guard abs(offset.x) > 0.5 || abs(offset.y) > 0.5 else { return }
+        resettingOffset = true
+        scrollView.setContentOffset(.zero, animated: false)
+        resettingOffset = false
+    }
+
+    private func overlap(for endFrame: CGRect?, forceZero: Bool) -> CGFloat {
+        if forceZero { return 0 }
+        guard let endFrame, let view = webView, let window = view.window else { return 0 }
+        let windowFrame = window.convert(endFrame, from: window.screen.coordinateSpace)
+        let viewFrame = view.convert(windowFrame, from: window)
+        return Self.keyboardOverlap(viewBounds: view.bounds, keyboardFrameInView: viewFrame)
+    }
+
+    private func handleChange(endFrame: CGRect?, duration: Double, curve: UInt, isLocal: Bool, forceZero: Bool = false) {
+        guard isLocal else { return }
+        let previous = currentOverlap
+        let next = overlap(for: endFrame, forceZero: forceZero)
+        currentOverlap = next
+        guard managed else { return }
+        if let scrollView = webView?.scrollView { resetScrollOffsetIfNeeded(scrollView) }
+        let durationMs = duration > 0 ? Int((duration * 1000).rounded()) : 0
+        if durationMs > 0 {
+            publish(phase: "start", height: previous, target: next, durationMs: durationMs, easing: Self.keyboardEasing(curve: curve))
+        } else {
+            publish(phase: "settle", height: next, target: next, durationMs: 0, easing: "")
+        }
+    }
+
+    private func handleDidChange(endFrame: CGRect?, isLocal: Bool, forceZero: Bool = false) {
+        guard isLocal else { return }
+        let next = overlap(for: endFrame, forceZero: forceZero)
+        currentOverlap = next
+        guard managed else { return }
+        if let scrollView = webView?.scrollView { resetScrollOffsetIfNeeded(scrollView) }
+        publish(phase: "end", height: next, target: next, durationMs: 0, easing: "")
+    }
+
+    private func publish(phase: String, height: CGFloat, target: CGFloat, durationMs: Int, easing: String) {
+        guard let view = webView else { return }
+        let safeBottom = max(0, view.safeAreaInsets.bottom)
+        let h = String(format: "%.2f", Double(height))
+        let t = String(format: "%.2f", Double(target))
+        let s = String(format: "%.2f", Double(safeBottom))
+        let script = "window.weqRemoteKeyboard={phase:'\(phase)',height:\(h),target:\(t),durationMs:\(durationMs),easing:'\(easing)',safeBottom:\(s)};window.dispatchEvent(new Event('weq-remote-keyboard'));"
+        view.evaluateJavaScript(script, completionHandler: nil)
+    }
+}
+
 @MainActor
 final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     static let windowLayoutScript = """
     window.webkit.messageHandlers.weqWindowLayout.postMessage('ready');
+    """
+    static let keyboardInitScript = """
+    window.weqRemoteKeyboard=window.weqRemoteKeyboard||{phase:'settle',height:0,target:0,durationMs:0,easing:''};
     """
     static let connectionHealthScript: String = {
         guard let url = Bundle.main.url(forResource: "web-connection-health", withExtension: "js") else { return "" }
@@ -313,6 +476,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     private static let menuObserver: String? = Bundle.main.url(forResource: "web-menu-handoff", withExtension: "js")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
     private var windowLayout = RemoteWindowLayout()
+    private var keyboard: RemoteKeyboardController?
     private var nativeMedia: RemoteNativeMedia?
     private var qqImages: RemoteQqImageHandler?
     private var dialogQueue: [(id: UUID, alert: UIAlertController, cancel: () -> Void)] = []
@@ -344,6 +508,11 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     fileprivate func publishWindowLayout(completion: (() -> Void)? = nil) {
         guard !closed else { return }
         view.evaluateJavaScript("window.weqRemoteWindowLayout=\(windowLayout.json);window.dispatchEvent(new Event('weq-remote-window-layout'));", completionHandler: { _, _ in completion?() })
+    }
+
+    fileprivate func setKeyboardManaged(_ managed: Bool) {
+        guard !closed else { return }
+        keyboard?.setManaged(managed)
     }
 
     func updateNetworkCost(_ cost: RemoteNetworkCost) {
@@ -428,6 +597,12 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         configuration.userContentController.add(windowLayout, name: "weqWindowLayout")
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.windowLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let keyboardHandler = RemoteKeyboardHandler()
+        keyboardHandler.owner = self
+        configuration.userContentController.add(keyboardHandler, name: "weqKeyboard")
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.keyboardInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        keyboard = RemoteKeyboardController(webView: view)
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.connectionHealthScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if let url = Bundle.main.url(forResource: "web-startup-progress", withExtension: "js"),
@@ -483,6 +658,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         navigationGeneration += 1
+        keyboard?.setManaged(false)
         cancelWebDialogs()
         nativeMedia?.stopAll()
         startupFinished = false
@@ -830,6 +1006,8 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         cancelWebDialogs()
         nativeMedia?.close()
         nativeMedia = nil
+        keyboard?.close()
+        keyboard = nil
         qqImages?.close()
         qqImages = nil
         startupTimeout?.cancel()
@@ -850,6 +1028,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         view.configuration.userContentController.removeScriptMessageHandler(forName: "weqDevelopmentResources")
         view.configuration.userContentController.removeScriptMessageHandler(forName: "weqConnection")
         view.configuration.userContentController.removeScriptMessageHandler(forName: "weqWindowLayout")
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "weqKeyboard")
         view.configuration.userContentController.removeScriptMessageHandler(forName: "weqMedia")
         onReady = nil
         onFailure = nil

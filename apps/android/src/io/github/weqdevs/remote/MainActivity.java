@@ -92,7 +92,7 @@ public final class MainActivity extends Activity {
     private View setupView;
     private android.widget.FrameLayout surface;
     private View webShell, setupMenu, fallbackMenu;
-    private boolean webMenuReady, insetWebView;
+    private boolean webMenuReady, insetWebView, webKeyboardManaged;
     private boolean setupProgressFramePending;
     android.webkit.WebView webView;
     private WebFeatures webFeatures;
@@ -1625,6 +1625,7 @@ public final class MainActivity extends Activity {
     private void reloadWebView(String targetURL) {
         webLoaded = false;
         webMenuReady = false;
+        webKeyboardManaged = false;
         webStartupRevision++;
         webStartupProblem = null;
         webDownload = null;
@@ -2201,6 +2202,7 @@ public final class MainActivity extends Activity {
     private void showWeb(String origin, String localSecret, int revision, boolean showProgress, String startupPath) {
         webLoaded = false;
         webMenuReady = false;
+        webKeyboardManaged = false;
         webStartupProblem = null;
         renderConnectionMenu();
         startWebStartupTimeout();
@@ -2231,6 +2233,7 @@ public final class MainActivity extends Activity {
                         foregroundRevision = 0;
                         webLoaded = false;
                         webMenuReady = false;
+        webKeyboardManaged = false;
                         webStartupProblem = null;
                         webDownload = null; webDevelopmentProgress = null;
                         webLoadingStage = WebDownloadProgress.LOADING_MESSAGE;
@@ -2276,7 +2279,7 @@ public final class MainActivity extends Activity {
                 // 缓存启动只显示网页和临时菜单，不挂载整张连接页。
                 LinearLayout shell = new LinearLayout(this); shell.setOrientation(LinearLayout.VERTICAL); shell.setBackgroundColor(webBackgroundColor());
                 shell.addView(webView, new LinearLayout.LayoutParams(-1, 0, 1f));
-                if (insetWebView) applyWebInsets(shell);
+                applyWebInsets(shell);
                 webShell = shell;
                 surface.addView(shell, 0, new android.widget.FrameLayout.LayoutParams(-1, -1));
                 if (showProgress) showSetup();
@@ -2405,13 +2408,18 @@ public final class MainActivity extends Activity {
             return Integer.parseInt(info.versionName.split("\\.")[0]) >= 136;
         } catch (Exception e) { return false; }
     }
+    void receiveWebKeyboardManaged(android.webkit.WebView page, boolean managed) {
+        if (webView != page) return;
+        webKeyboardManaged = managed;
+        if (webShell != null) webShell.requestApplyInsets();
+    }
     private void applyWebInsets(LinearLayout shell) {
-        shell.setOnApplyWindowInsetsListener((view, insets) -> {
-            android.graphics.Rect bars = WindowInsetsHelper.webInsets(insets);
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return insets;
+        WindowInsetsHelper.attachWebKeyboard(shell, insetWebView, new WindowInsetsHelper.KeyboardBridge() {
+            @Override public boolean isManaged() { return webKeyboardManaged; }
+            @Override public void onKeyboard(String phase, double heightCss, double targetCss, double safeBottomCss) {
+                if (webFeatures != null) webFeatures.updateKeyboard(phase, heightCss, targetCss, safeBottomCss);
+            }
         });
-        shell.requestApplyInsets();
     }
     private void closeWeb() {
         main.removeCallbacks(healthDeadline);
@@ -2420,6 +2428,7 @@ public final class MainActivity extends Activity {
         foregroundPending = false;
         foregroundRevision = 0;
         webMenuReady = false;
+        webKeyboardManaged = false;
         webDownload = null;
         webDevelopmentProgress = null;
         if (webView != null) {

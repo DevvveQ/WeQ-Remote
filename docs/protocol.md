@@ -57,6 +57,7 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 | 省流量运行参数 | 网页通过 Android `networkPreference(mode)` 或 iOS `weqShell.postMessage({dataSaverMode:mode})` 设置本次连接的 `auto`、`always` 或 `never`。网页可将实际生效结果映射为后两者。缺省为 `auto`。原生用于更新取样决策。 |
 | 主题色 | 默认按状态响应同步电脑主题色。字段缺失、无效或显式断开时，原生采用手机设置。关闭同步后，当前网页通过 iOS `window.weqRemoteThemeAccent` 或 Android `weqRemoteLinks.themeAccent()` 取得手机颜色，空串表示跟随电脑。开关或选色变更触发 `weq-remote-theme-accent`，只影响本端。 |
 | `window.weqRemoteWindowLayout` | iOS 可选快照 `{width,height,topLeft:{width,height},topRight:{width,height}}`。几何变化发送 `weq-remote-window-layout`。iPadOS 26 起取物理左右的窗口角部占位（可能含圆角）。有占位时首屏显示前同步并等待两帧，网页只避让相交操作区。 |
+| `window.weqRemoteKeyboard` | 原生软键盘状态 `{phase,height,target,durationMs,easing,safeBottom?}`，`phase` 为 `start`、`progress`、`end` 或 `settle`，变化发送 `weq-remote-keyboard`。新版网页通过 iOS `weqKeyboard` 消息（`'managed'`/`'unmanaged'`）或 Android `weqRemoteLinks.keyboardManaged(boolean)`（能力检测 `supportsNativeKeyboard()`）声明接管后，iOS 抑制 `scrollView.contentOffset` 自动整页偏移并下发 UIKit 动画时长曲线，Android API 30+ 经 `WindowInsetsAnimation.Callback` 逐帧下发并消费 `ime` inset。旧网页保留原路径兼容（Android 旧内核 `< 136` 仍同步按帧动画 `paddingBottom` 并消费 `ime`）。 |
 
 原生连接菜单提供详情、立即检查、重新连接、断开和启动时自动连接。断开保留授权并暂停本次自动恢复。首页删除仅移除手机保存的电脑，电脑侧授权单独撤销。软件更新从 GitHub 发布目录按本机测试版偏好筛选版本，通过加速源读取对应标签的 `SHA256SUMS`，核对版本及平台后给出下载和备用源。省流量时跳过取样测速，测速失败按已验证的清单延迟排序。系统浏览器承接下载，安装及完整包校验由用户操作。
 
