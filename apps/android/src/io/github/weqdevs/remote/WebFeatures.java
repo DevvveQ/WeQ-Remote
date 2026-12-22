@@ -338,7 +338,8 @@ final class WebFeatures extends WebChromeClient {
         if (!connectionObserver.isEmpty()) view.evaluateJavascript(connectionObserver, null);
         if (!resourceObserver.isEmpty()) view.evaluateJavascript(resourceObserver, null);
         if (closed) return;
-        if (!closed) view.evaluateJavascript("window.weqRemoteKeyboard=window.weqRemoteKeyboard||{phase:'settle',height:0,target:0,durationMs:0,easing:''};", null);
+        if (android.os.Build.VERSION.SDK_INT >= 30)
+            view.evaluateJavascript("window.weqRemoteKeyboard=window.weqRemoteKeyboard||{phase:'settle',height:0,target:0,durationMs:0,easing:''};", null);
         view.evaluateJavascript("(function(){function report(){var s=window.weqRemoteStartup;if(s)weqRemoteLinks.startup(s.state,s.message||'');}if(!window.__weqStartupListener){window.__weqStartupListener=true;window.addEventListener('weq-remote-startup',report);}report();var d=window.weqRemoteDevelopmentResources;if(d)weqRemoteLinks.developmentResources(JSON.stringify(d));})()", null);
     }
     @Override public boolean onConsoleMessage(android.webkit.ConsoleMessage message) {

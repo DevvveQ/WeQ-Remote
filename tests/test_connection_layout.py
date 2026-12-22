@@ -16,6 +16,12 @@ class ConnectionLayoutTests(unittest.TestCase):
         self.assertIn('WindowInsetsHelper.webInsets(insets)', source)
         self.assertIn('WindowInsetsHelper.attachWebKeyboard(shell, insetWebView,', source)
         self.assertNotIn('WindowInsets.Type.', source)
+        features = (ANDROID / 'WebFeatures.java').read_text()
+        self.assertIn(
+            'if (android.os.Build.VERSION.SDK_INT >= 30)\n'
+            '            view.evaluateJavascript("window.weqRemoteKeyboard=',
+            features,
+        )
 
     def test_details_are_in_menus_not_home_footer(self):
         ios = (ROOT / 'apps/ios/Sources/WeQRemoteApp.swift').read_text()
