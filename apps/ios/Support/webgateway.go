@@ -416,6 +416,14 @@ func WeQGatewayHasRelease(id C.int) C.int {
 	return 0
 }
 
+//export WeQReloadGateway
+func WeQReloadGateway(id C.int) C.int {
+	if gateway := weqGateway(id); gateway != nil && gateway.Reload() {
+		return 1
+	}
+	return 0
+}
+
 //export WeQHasCachedWebRelease
 func WeQHasCachedWebRelease(directory, token *C.char) C.int {
 	if webgateway.HasCachedRelease(C.GoString(directory), C.GoString(token)) {

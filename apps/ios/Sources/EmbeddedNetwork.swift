@@ -262,6 +262,14 @@ final class EmbeddedNetwork: ObservableObject {
         }.value
     }
 
+    func reloadWeb() async -> Bool {
+        let handle = gateway
+        guard handle != 0 else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            WeQReloadGateway(handle) == 1
+        }.value
+    }
+
     func ensureLocalServices() async {
         if let active = ensuringLocalServices {
             await active.value

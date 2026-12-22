@@ -131,6 +131,8 @@ public final class MainActivity extends Activity {
     private volatile String webThemeAccent = "";
     private Runnable repaintHomeTheme, repaintThemeSettings;
     private boolean webLoaded;
+    private boolean reloadingWebRelease;
+    private String webStartupURL;
     private WebGateway webGateway;
     private String webLoadingStage = "正在准备网页连接";
     private String webStartupProblem;
@@ -1250,7 +1252,31 @@ public final class MainActivity extends Activity {
         catch (android.content.ActivityNotFoundException missing) { android.widget.Toast.makeText(this, "未找到可用浏览器", android.widget.Toast.LENGTH_LONG).show(); }
     }
 
+    void reloadWebRelease(android.webkit.WebView page) {
+        if (webView != page || !webLoaded || webGateway == null || reloadingWebRelease || !visible) return;
+        final WebGateway gateway = webGateway;
+        final int revision = generation;
+        final String targetURL = webStartupURL;
+        reloadingWebRelease = true;
+        worker.execute(() -> {
+            boolean ok = false;
+            try { ok = gateway.reload(); } catch (Exception ignored) { }
+            final boolean ready = ok;
+            main.post(() -> {
+                if (webView != page) return;
+                reloadingWebRelease = false;
+                if (revision != generation || webGateway != gateway || !visible) return;
+                if (ready) reloadWebView(targetURL);
+                else if (webFeatures != null) webFeatures.reloadReleaseFailed();
+            });
+        });
+    }
+
     private void reloadWebView() {
+        reloadWebView(null);
+    }
+
+    private void reloadWebView(String targetURL) {
         webLoaded = false;
         webMenuReady = false;
         webStartupRevision++;
@@ -1262,7 +1288,8 @@ public final class MainActivity extends Activity {
         showSetup();
         render();
         startWebStartupTimeout();
-        webView.reload();
+        if (targetURL != null) webView.loadUrl(targetURL);
+        else webView.reload();
     }
 
     private void startNetwork() {
@@ -1883,7 +1910,8 @@ public final class MainActivity extends Activity {
                 if (showProgress) showSetup();
                 else surface.removeView(setupView);
                 render();
-                webView.loadUrl(origin + startupPath);
+                webStartupURL = origin + startupPath;
+                webView.loadUrl(webStartupURL);
             });
         });
     }
@@ -2036,6 +2064,8 @@ public final class MainActivity extends Activity {
 
     private void disposeWebPage(boolean rendererGone) {
         localCacheSettings = null;
+        reloadingWebRelease = false;
+        webStartupURL = null;
         if (webFeatures != null) { webFeatures.close(rendererGone); webFeatures = null; }
         if (webView != null) {
             android.webkit.WebView page = webView;

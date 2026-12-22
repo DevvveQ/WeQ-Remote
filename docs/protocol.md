@@ -49,6 +49,7 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 | 接口 | 行为 |
 | --- | --- |
 | `window.weqRemoteShell.openMenu()` | 打开原生连接菜单。iOS 在主文档开始时注入。Android 在可见提交时注入并发送 `weq-remote-shell-ready`，加载完成时补注入。原生确认当前 WebView、导航轮次与网页按钮可操作后才交接。重载或渲染失效时恢复入口。 |
+| `window.weqRemoteShell.reloadRelease?()` | 向电脑复核并切换本地缓存的网页版本，成功后不拆网络直接回到启动入口加载新版；失败或不可用时派发 `weq-remote-reload-failed` 供更新横幅重试。 |
 | `window.weqRemoteLinks.open(absoluteURL)` | 将当前电脑主文档的外链交给系统，覆盖异步跨源 `window.open`。空白窗口、同源链接、Blob 和鉴权下载走各自的原有路径。 |
 | `weq-remote-task-download-saved` | 带 `weqTaskDownload` 请求标识的同源下载实际保存后，原生向当前网页发出事件，`detail` 为原 UUID。Android 在写入用户选择的位置成功后上报，iOS 在保存到文件或相册的系统操作成功后上报。取消、失败和其他分享操作由网页保留确认入口。 |
 | `window.weqMobileNavigation.back(): boolean` | Android 系统返回调用。已处理或正在处理返回为 true，顶层为 false，由系统处理。iOS 使用网页左缘手势。 |

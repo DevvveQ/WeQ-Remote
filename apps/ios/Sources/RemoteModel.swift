@@ -42,6 +42,7 @@ final class RemoteModel: ObservableObject {
     @Published private(set) var webSession: RemoteWebSession?
     @Published private(set) var webReady = false
     @Published private(set) var webMenuReady = false
+    private var reloadingWebRelease = false
     @Published private(set) var openingCachedWeb = false
     @Published private(set) var webLoadingStage = WebDownloadProgress.loadingMessage
     @Published private(set) var webDownload: WebDownloadProgress?
@@ -541,6 +542,7 @@ final class RemoteModel: ObservableObject {
         openingCachedWeb = cached
         webReady = false
         webMenuReady = false
+        reloadingWebRelease = false
         webLoadingStage = WebDownloadProgress.loadingMessage
         webDownload = nil
         webDevelopmentProgress = nil
@@ -598,6 +600,24 @@ final class RemoteModel: ObservableObject {
             self.failure = nil
         }
         session.onMenu = { [weak self] in self?.showingDetails = true }
+        session.onReloadRelease = { [weak self, weak session] in
+            guard let self, let session, self.webSession === session, !self.reloadingWebRelease else { return }
+            self.reloadingWebRelease = true
+            let generation = self.revision
+            Task { @MainActor [weak self, weak session] in
+                guard let self, let session else { return }
+                let ok = await self.network.reloadWeb()
+                guard self.webSession === session else { return }
+                self.reloadingWebRelease = false
+                guard generation == self.revision else { return }
+                if ok {
+                    self.webLoadingStage = WebDownloadProgress.loadingMessage
+                    session.reloadStartup()
+                } else {
+                    session.reloadReleaseFailed()
+                }
+            }
+        }
         session.onMenuReady = { [weak self, weak session] ready in
             guard let self, self.webSession === session, self.webMenuReady != ready else { return }
             self.webMenuReady = ready
@@ -635,6 +655,7 @@ final class RemoteModel: ObservableObject {
         webDevelopmentProgress = nil
         webReady = false
         webMenuReady = false
+        reloadingWebRelease = false
         openingCachedWeb = false
         connected = false
         updateCachedWebAvailability()
@@ -1088,6 +1109,7 @@ final class RemoteModel: ObservableObject {
         probingSessions.removeAll()
         webReady = false
         webMenuReady = false
+        reloadingWebRelease = false
         openingCachedWeb = false
         webSession?.close()
         network.closeWeb()

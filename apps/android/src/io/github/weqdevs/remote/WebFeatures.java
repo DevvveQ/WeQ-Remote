@@ -205,6 +205,12 @@ final class WebFeatures extends WebChromeClient {
                     ((MainActivity) activity).showConnectionMenu();
             });
         }
+        @android.webkit.JavascriptInterface public void reloadRelease() {
+            activity.runOnUiThread(() -> {
+                if (!closed && WebAccess.sameOrigin(origin, view.getUrl()) && activity instanceof MainActivity)
+                    ((MainActivity) activity).reloadWebRelease(view);
+            });
+        }
         @android.webkit.JavascriptInterface public void menuReady(int revision, boolean ready) {
             activity.runOnUiThread(() -> {
                 if (!closed && WebAccess.sameOrigin(origin, view.getUrl()) && activity instanceof MainActivity)
@@ -313,7 +319,12 @@ final class WebFeatures extends WebChromeClient {
     }
 
     private void injectShell() {
-        view.evaluateJavascript("if(!window.weqRemoteShell){window.weqRemoteConnection=window.weqRemoteConnection||{state:'connected',foreground:0};window.weqRemoteShell={openMenu:function(){weqRemoteLinks.openMenu()},connectionFailed:function(){weqRemoteLinks.connectionFailed()}};window.dispatchEvent(new Event('weq-remote-shell-ready'));}", null);
+        view.evaluateJavascript("if(!window.weqRemoteShell){window.weqRemoteConnection=window.weqRemoteConnection||{state:'connected',foreground:0};window.weqRemoteShell={openMenu:function(){weqRemoteLinks.openMenu()},reloadRelease:function(){weqRemoteLinks.reloadRelease()},connectionFailed:function(){weqRemoteLinks.connectionFailed()}};window.dispatchEvent(new Event('weq-remote-shell-ready'));}", null);
+    }
+
+    void reloadReleaseFailed() {
+        if (!closed && WebAccess.sameOrigin(origin, view.getUrl()))
+            view.evaluateJavascript("window.dispatchEvent(new Event('weq-remote-reload-failed'));", null);
     }
 
     void observeMenu(int revision) {

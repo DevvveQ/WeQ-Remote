@@ -38,6 +38,7 @@ private final class RemoteShellHandler: NSObject, WKScriptMessageHandler {
               let url = message.frameInfo.request.url,
               RemoteWebPolicy.sameOrigin(url, endpoint: owner.endpoint) else { return }
         if message.body as? String == "menu" { owner.openMenu() }
+        else if message.body as? String == "reload" { owner.reloadRelease() }
         else if let value = message.body as? [String: Any], let revision = value["menuRevision"] as? Int, let ready = value["menuReady"] as? Bool {
             owner.receiveMenuReady(revision: revision, ready: ready)
         }
@@ -324,6 +325,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     var onDownload: ((WebDownloadProgress?) -> Void)?
     var onDevelopmentProgress: ((WebDevelopmentProgress) -> Void)?
     var onMenu: (() -> Void)?
+    var onReloadRelease: (() -> Void)?
     var onMenuReady: ((Bool) -> Void)?
     var onConnectionFailure: (() -> Void)?
 
@@ -437,7 +439,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
             source: "window.addEventListener('weq-remote-startup',function(){if(window.weqRemoteStartup)window.webkit.messageHandlers.weqStartup.postMessage(window.weqRemoteStartup)});",
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.userContentController.addUserScript(WKUserScript(
-            source: "window.weqRemoteConnection={state:'connected',foreground:0};window.weqRemoteShell={openMenu:function(){window.webkit.messageHandlers.weqShell.postMessage('menu')},connectionFailed:function(){window.webkit.messageHandlers.weqConnection.postMessage('failed')}};",
+            source: "window.weqRemoteConnection={state:'connected',foreground:0};window.weqRemoteShell={openMenu:function(){window.webkit.messageHandlers.weqShell.postMessage('menu')},reloadRelease:function(){window.webkit.messageHandlers.weqShell.postMessage('reload')},connectionFailed:function(){window.webkit.messageHandlers.weqConnection.postMessage('failed')}};",
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if endpoint.scheme == "http" {
             let media = RemoteNativeMedia(view: view, endpoint: endpoint)
@@ -539,6 +541,23 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     fileprivate func openMenu() {
         guard !closed else { return }
         onMenu?()
+    }
+
+    fileprivate func reloadRelease() {
+        guard !closed else { return }
+        onReloadRelease?()
+    }
+
+    func reloadReleaseFailed() {
+        guard !closed, let url = view.url, RemoteWebPolicy.sameOrigin(url, endpoint: endpoint) else { return }
+        view.evaluateJavaScript("window.dispatchEvent(new Event('weq-remote-reload-failed'));", completionHandler: nil)
+    }
+
+    func reloadStartup() {
+        guard !closed else { return }
+        navigationGeneration += 1
+        onLoading?()
+        view.load(URLRequest(url: startupURL))
     }
 
     func receiveMenuReady(revision: Int, ready: Bool) {
@@ -839,6 +858,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         onProgress = nil
         onDownload = nil
         onMenu = nil
+        onReloadRelease = nil
         onMenuReady = nil
         onConnectionFailure = nil
         view.loadHTMLString("", baseURL: nil)

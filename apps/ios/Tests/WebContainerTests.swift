@@ -245,9 +245,11 @@ final class WebContainerTests: XCTestCase {
         XCTAssertEqual(script?.isForMainFrameOnly, true)
         session.onLoading = {}
         session.onMenu = {}
+        session.onReloadRelease = {}
         session.close()
         XCTAssertNil(session.onLoading)
         XCTAssertNil(session.onMenu)
+        XCTAssertNil(session.onReloadRelease)
     }
     @MainActor
     func testBackgroundVideoStaysInlineWithoutChangingPlaybackPolicy() {
