@@ -223,6 +223,8 @@ struct RemoteView: View {
                                         Text("探测中…").font(.caption2).foregroundStyle(.secondary)
                                     case .reachable(let ms):
                                         Text("可达 · \(ms) ms").font(.caption2).foregroundStyle(Color(uiColor: .systemGreen))
+                                    case .inactive(let reason):
+                                        Text(reason).font(.caption2).foregroundStyle(.secondary)
                                     case .failed(let reason):
                                         Text(reason).font(.caption2).foregroundStyle(Color(uiColor: .systemRed))
                                     }

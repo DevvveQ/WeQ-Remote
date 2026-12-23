@@ -93,7 +93,7 @@ final class RemoteModel: ObservableObject {
     private var credentialsReadable = true
     @Published private(set) var credentialsError: CredentialLoadError?
     enum RouteProbeState: Equatable {
-        case checking, reachable(Int), failed(String)
+        case checking, reachable(Int), inactive(String), failed(String)
     }
     @Published private(set) var routeProbes: [URL: RouteProbeState] = [:]
     @Published private(set) var probingRoutes = false
@@ -289,8 +289,12 @@ final class RemoteModel: ObservableObject {
             for url in list {
                 group.addTask { @MainActor in
                     if url.scheme == "http" && !self.network.hasRunningNode(for: enrollment) {
-                        let reason = self.network.message == "未启动" ? "内嵌网络未启动" : self.network.message
-                        return (url, .failed(reason))
+                        let message = self.network.message
+                        if message == "网络连接失败，请重试" {
+                            return (url, .failed(message))
+                        }
+                        let reason = (message == "未启动" || message == "已连接") ? "内嵌网络未启动" : message
+                        return (url, .inactive(reason))
                     }
                     let start = ContinuousClock.now
                     do {
