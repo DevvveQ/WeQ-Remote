@@ -35,6 +35,9 @@ public final class WebStartupTest {
         check(WebStartup.webViewMajor(null) == 0);
         check(WebStartup.webViewMajor("unknown") == 0);
         check(WebStartup.outdatedWebViewNotice("108.0.5359.128").contains("108"));
+        check(WebStartup.outdatedWebViewNotice("108.0.5359.128", 108) == null);
+        check(WebStartup.outdatedWebViewNotice("109.0.5414.117", 108).contains("109"));
+        check(WebStartup.outdatedWebViewNotice("100.0.4896.127", 108).contains("100"));
         check(WebStartup.outdatedWebViewNotice("110.0.5481.65") != null);
         check(WebStartup.outdatedWebViewNotice("111.0.5563.58") == null);
         check(WebStartup.outdatedWebViewNotice("136.0.0.0") == null);

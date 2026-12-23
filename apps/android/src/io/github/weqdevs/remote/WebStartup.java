@@ -21,8 +21,12 @@ final class WebStartup {
     }
 
     static String outdatedWebViewNotice(String version) {
+        return outdatedWebViewNotice(version, 0);
+    }
+
+    static String outdatedWebViewNotice(String version, int ignoredMajor) {
         int major = webViewMajor(version);
-        if (major <= 0 || major >= MIN_CSS_WEBVIEW_MAJOR) return null;
+        if (major <= 0 || major >= MIN_CSS_WEBVIEW_MAJOR || major == ignoredMajor) return null;
         return "当前系统 WebView 版本（" + major + "）偏低，部分颜色或排版可能异常，建议更新 Android System WebView。";
     }
 

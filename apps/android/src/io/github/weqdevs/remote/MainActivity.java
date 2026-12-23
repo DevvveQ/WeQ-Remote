@@ -2374,35 +2374,58 @@ public final class MainActivity extends Activity {
     }
     private void maybeShowWebViewNotice() {
         if (webViewNoticeDismissed || webViewNotice != null || !(webShell instanceof LinearLayout)) return;
-        String message = WebStartup.outdatedWebViewNotice(webViewVersion());
+        String version = webViewVersion();
+        int major = WebStartup.webViewMajor(version);
+        final String ignoredPref = "ignoredWebViewNoticeMajor";
+        String message = WebStartup.outdatedWebViewNotice(version, getPreferences(MODE_PRIVATE).getInt(ignoredPref, 0));
         if (message == null) return;
         boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        int ink = dark ? Color.rgb(255, 224, 150) : Color.rgb(102, 68, 0);
         LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(12), dp(8), dp(8), dp(8));
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setPadding(dp(12), dp(10), dp(4), dp(4));
         bar.setBackgroundColor(dark ? Color.rgb(58, 46, 20) : Color.rgb(255, 244, 214));
         TextView note = text(message, 12);
-        note.setTextColor(dark ? Color.rgb(255, 224, 150) : Color.rgb(102, 68, 0));
+        note.setTextColor(ink);
         note.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        bar.addView(note, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView dismiss = new TextView(this);
-        dismiss.setText("知道了");
-        dismiss.setTextSize(12);
-        dismiss.setTypeface(dismiss.getTypeface(), android.graphics.Typeface.BOLD);
-        dismiss.setTextColor(dark ? Color.rgb(255, 224, 150) : Color.rgb(102, 68, 0));
-        dismiss.setPadding(dp(12), dp(8), dp(12), dp(8));
-        dismiss.setMinHeight(dp(36));
-        dismiss.setGravity(android.view.Gravity.CENTER);
-        dismiss.setContentDescription("关闭 WebView 版本提示");
-        dismiss.setOnClickListener(view -> {
-            webViewNoticeDismissed = true;
-            if (bar.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) bar.getParent()).removeView(bar);
-            if (webViewNotice == bar) webViewNotice = null;
+        LinearLayout.LayoutParams noteParams = new LinearLayout.LayoutParams(-1, -2);
+        noteParams.setMarginEnd(dp(8));
+        bar.addView(note, noteParams);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL);
+        TextView ignore = webViewNoticeAction("忽略此版本", "忽略当前 WebView 版本提示", ink, false);
+        ignore.setOnClickListener(view -> {
+            getPreferences(MODE_PRIVATE).edit().putInt(ignoredPref, major).apply();
+            closeWebViewNotice(bar);
         });
-        bar.addView(dismiss, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams ignoreParams = new LinearLayout.LayoutParams(-2, -2);
+        ignoreParams.setMarginEnd(dp(4));
+        actions.addView(ignore, ignoreParams);
+        TextView dismiss = webViewNoticeAction("知道了", "关闭 WebView 版本提示", ink, true);
+        dismiss.setOnClickListener(view -> closeWebViewNotice(bar));
+        actions.addView(dismiss, new LinearLayout.LayoutParams(-2, -2));
+        bar.addView(actions, new LinearLayout.LayoutParams(-1, -2));
         webViewNotice = bar;
         ((LinearLayout) webShell).addView(bar, new LinearLayout.LayoutParams(-1, -2));
+    }
+    private TextView webViewNoticeAction(String label, String description, int color, boolean bold) {
+        TextView action = new TextView(this);
+        action.setText(label);
+        action.setTextSize(12);
+        if (bold) action.setTypeface(action.getTypeface(), android.graphics.Typeface.BOLD);
+        action.setTextColor(color);
+        action.setPadding(dp(12), dp(8), dp(12), dp(8));
+        action.setMinHeight(dp(36));
+        action.setGravity(android.view.Gravity.CENTER);
+        action.setFocusable(true);
+        action.setContentDescription(description);
+        return action;
+    }
+    private void closeWebViewNotice(View bar) {
+        webViewNoticeDismissed = true;
+        if (bar.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) bar.getParent()).removeView(bar);
+        if (webViewNotice == bar) webViewNotice = null;
     }
     private String webRecovery() {
         return computerVerified ? "本次已连到电脑，无需重新扫码。" : "可使用已保存的配对重试，无需重新扫码。";
