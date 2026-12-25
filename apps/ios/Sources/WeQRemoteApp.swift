@@ -222,7 +222,7 @@ struct RemoteView: View {
                                     case .checking:
                                         Text("探测中…").font(.caption2).foregroundStyle(.secondary)
                                     case .reachable(let requestMs, let connectMs):
-                                        let label = connectMs.map { "可达 · \(requestMs) ms（建连 \($0) ms）" } ?? "可达 · \(requestMs) ms（含建连）"
+                                        let label = connectMs.map { "可达，\(requestMs) ms（建连 \($0) ms）" } ?? "可达，\(requestMs) ms（含建连）"
                                         Text(label).font(.caption2).foregroundStyle(Color(uiColor: .systemGreen))
                                     case .inactive(let reason):
                                         Text(reason).font(.caption2).foregroundStyle(.secondary)

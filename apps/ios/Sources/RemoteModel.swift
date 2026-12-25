@@ -226,7 +226,7 @@ final class RemoteModel: ObservableObject {
     }
     var versionInfo: String {
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "未知"
-        return "WeQ Remote \(appVersion) (\(build)) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+        return "WeQ Remote \(appVersion) (\(build)) / \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
     }
     private var deviceInfo: RemoteDeviceInfo {
         var system = utsname()

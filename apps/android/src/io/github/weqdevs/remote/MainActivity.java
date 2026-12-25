@@ -1058,7 +1058,7 @@ public final class MainActivity extends Activity {
             + "\n" + networkState.getText()
             + "\n最近成功：" + checked + "\n请求耗时：" + latency
             + webReleaseNote
-            + "\nWeQ Remote " + appVersion + " (" + build + ") · Android " + android.os.Build.VERSION.RELEASE;
+            + "\nWeQ Remote " + appVersion + " (" + build + ") / Android " + android.os.Build.VERSION.RELEASE;
     }
     private void openTailscaleLogin() {
         String safe = safeLogin(loginURL);
@@ -1118,15 +1118,15 @@ public final class MainActivity extends Activity {
                 boolean missing = !ConnectionStore.availableEndpoints(latest).contains(candidate);
                 StringBuilder line = new StringBuilder();
                 line.append(selected ? "● " : "○ ").append(Invitation.routeKind(candidate));
-                if (inUse) line.append(" · 使用中");
-                if (missing) line.append(" · 电脑当前未上报");
+                if (inUse) line.append("（使用中）");
+                if (missing) line.append("（电脑当前未上报）");
                 RouteProbeEntry probe = routeProbes.get(candidate);
-                if (probingRoutes && probe == null) line.append(" · 探测中…");
+                if (probingRoutes && probe == null) line.append("，探测中…");
                 else if (probe != null) {
                     if (probe.ok) {
-                        line.append(" · ").append(probe.latencyMs).append(" ms")
+                        line.append("，").append(probe.latencyMs).append(" ms")
                             .append(probe.connectMs != null ? "（建连 " + probe.connectMs + " ms）" : "（含建连）");
-                    } else line.append(" · ").append(probe.error);
+                    } else line.append("，").append(probe.error);
                 }
                 line.append("\n").append(candidate);
                 Button item = routeChoiceButton(line.toString(), !switchingRoute && !pairingInProgress, () -> {
