@@ -491,8 +491,22 @@ func TestProbeRoutesReportsLatencyAndErrorsWithoutStartingEmbedded(t *testing.T)
 	if err := json.Unmarshal([]byte(encoded), &results); err != nil {
 		t.Fatalf("invalid probe JSON %q: %v", encoded, err)
 	}
-	if len(results) != 4 || !results[0].OK || results[1].Error != "未授权" || results[2].Error != "不可达" || results[3].Error != "证书不匹配" {
+	if len(results) != 4 || !results[0].OK || results[0].ConnectMs == nil || results[1].Error != "未授权" || results[2].Error != "不可达" || results[3].Error != "证书不匹配" {
 		t.Fatalf("unexpected probe results: %+v", results)
+	}
+	warmFailCalls := 0
+	fallbackEncoded := network.probeRoutes(t.TempDir(), `["`+lan+`"]`, pin, token, 500, func(ctx context.Context, endpoint string) (*Client, bool, error) {
+		return &Client{directEndpoint: endpoint, ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			warmFailCalls++
+			if warmFailCalls == 1 {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"product":"WeQ Remote","protocol":1,"scope":"status:read","online":true}`)), Header: make(http.Header)}, nil
+			}
+			return nil, errors.New("warm probe failed")
+		})}}, false, nil
+	})
+	var fallbackRes []RouteProbeResult
+	if err := json.Unmarshal([]byte(fallbackEncoded), &fallbackRes); err != nil || len(fallbackRes) != 1 || !fallbackRes[0].OK || fallbackRes[0].ConnectMs != nil {
+		t.Fatalf("unexpected warm-fallback probe result: %s", fallbackEncoded)
 	}
 	embeddedOnly := network.ProbeRoutes(t.TempDir(), `["`+embedded+`"]`, "", token, 500)
 	var embeddedRes []RouteProbeResult

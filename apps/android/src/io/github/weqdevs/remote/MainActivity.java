@@ -50,8 +50,11 @@ public final class MainActivity extends Activity {
     private static final class RouteProbeEntry {
         final boolean ok;
         final long latencyMs;
+        final Long connectMs;
         final String error;
-        RouteProbeEntry(boolean ok, long latencyMs, String error) { this.ok = ok; this.latencyMs = latencyMs; this.error = error; }
+        RouteProbeEntry(boolean ok, long latencyMs, Long connectMs, String error) {
+            this.ok = ok; this.latencyMs = latencyMs; this.connectMs = connectMs; this.error = error;
+        }
     }
 
     final Handler main = new Handler(Looper.getMainLooper());
@@ -861,9 +864,10 @@ public final class MainActivity extends Activity {
     private String heroDetail() {
         if (claimID != null) return "在电脑上核对校验码，并允许这台手机访问";
         if (!webLoaded && !hasWebFailure() && (paired || webGateway != null)) {
-            if (webDownload != null) return webDownload.detail();
-            if (webDevelopmentProgress != null) return webDevelopmentProgress.detail();
-            return computerHost("页面准备好后自动进入");
+            String note = unversionedComputerWeb && !hasCachedWeb ? "\n电脑未提供离线包（开发版或旧版），首次资源较多" : "";
+            if (webDownload != null) return webDownload.detail() + note;
+            if (webDevelopmentProgress != null) return webDevelopmentProgress.detail() + note;
+            return computerHost("页面准备好后自动进入") + note;
         }
         if (busy) return computerHost("正在准备与电脑的连接");
         if (failure != null) return computerHost("");
@@ -1035,6 +1039,7 @@ public final class MainActivity extends Activity {
     private String displayedEndpoint() {
         return activeEndpoint != null && !activeEndpoint.isEmpty() ? activeEndpoint : endpoint;
     }
+    private boolean unversionedComputerWeb;
     private String connectionDetails() {
         String checked = health.checkedAt == 0 ? "尚未验证" : java.text.DateFormat.getTimeInstance().format(new java.util.Date(health.checkedAt));
         String latency = health.latency == null ? "—" : health.latency + " ms";
@@ -1046,11 +1051,13 @@ public final class MainActivity extends Activity {
         if (preferredEndpoint != null && current != null && !ConnectionStore.availableEndpoints(current).contains(preferredEndpoint)) {
             mode += "（电脑当前未上报）";
         }
+        String webReleaseNote = unversionedComputerWeb ? "\n页面版本：开发版或旧版（无离线包，首次加载较多）" : "";
         return "连接：" + (node == null ? "未连接" : health.status()) + "\n电脑：" + (shown != null ? shown : rememberedComputer ? ConnectionStore.label(current) : "未选择")
             + "\n连接方式：" + connectionRoute
             + "\n选路模式：" + mode
             + "\n" + networkState.getText()
             + "\n最近成功：" + checked + "\n请求耗时：" + latency
+            + webReleaseNote
             + "\nWeQ Remote " + appVersion + " (" + build + ") · Android " + android.os.Build.VERSION.RELEASE;
     }
     private void openTailscaleLogin() {
@@ -1115,7 +1122,12 @@ public final class MainActivity extends Activity {
                 if (missing) line.append(" · 电脑当前未上报");
                 RouteProbeEntry probe = routeProbes.get(candidate);
                 if (probingRoutes && probe == null) line.append(" · 探测中…");
-                else if (probe != null) line.append(probe.ok ? " · " + probe.latencyMs + " ms" : " · " + probe.error);
+                else if (probe != null) {
+                    if (probe.ok) {
+                        line.append(" · ").append(probe.latencyMs).append(" ms")
+                            .append(probe.connectMs != null ? "（建连 " + probe.connectMs + " ms）" : "（含建连）");
+                    } else line.append(" · ").append(probe.error);
+                }
                 line.append("\n").append(candidate);
                 Button item = routeChoiceButton(line.toString(), !switchingRoute && !pairingInProgress, () -> {
                     if (candidate.equals(preferredEndpoint) && node != null && online) return;
@@ -1162,14 +1174,15 @@ public final class MainActivity extends Activity {
         routeProbes.clear();
         if (refreshRoutesDialog != null) refreshRoutesDialog.run();
         probeWorker.execute(() -> {
-            String raw = tailscale.probeRoutes(directory, rawEndpoints, pin, credential, 4000);
+            String raw = tailscale.probeRoutes(directory, rawEndpoints, pin, credential, 8000);
             java.util.Map<String, RouteProbeEntry> results = new java.util.HashMap<>();
             try {
                 org.json.JSONArray array = new org.json.JSONArray(raw);
                 for (int i = 0; i < array.length(); i++) {
                     JSONObject row = array.getJSONObject(i);
+                    Long connectMs = row.has("connectMs") && !row.isNull("connectMs") ? row.getLong("connectMs") : null;
                     results.put(row.getString("endpoint"), new RouteProbeEntry(
-                        row.optBoolean("ok", false), row.optLong("latencyMs", 0), row.optString("error", "")));
+                        row.optBoolean("ok", false), row.optLong("latencyMs", 0), connectMs, row.optString("error", "")));
                 }
             } catch (Exception ignored) { }
             main.post(() -> {
@@ -1265,6 +1278,7 @@ public final class MainActivity extends Activity {
                     paired = true;
                     computerVerified = true;
                     routeSwitchError = null;
+                    unversionedComputerWeb = webRelease.isEmpty();
                     receiveThemeAccent(themeAccent);
                     try { saveConnectionRoutes(updatedRoutes, credential); } catch (Exception ignored) { }
                     health.succeeded(System.currentTimeMillis(), milliseconds, SystemClock.elapsedRealtime());
@@ -1764,7 +1778,7 @@ public final class MainActivity extends Activity {
         closeWeb();
         generation++;
         pairingInProgress = false; approvalInFlight = false;
-        main.removeCallbacks(approvalPoll); endpoint = null; activeEndpoint = null; routeSwitchError = null; switchingRoute = false; probingRoutes = false; routeProbes.clear(); token = null; fingerprint = null; connectionRoutes = null; allowsEmbedded = false; claimID = null; paired = false; restoring = false; updatingConnection = false;
+        main.removeCallbacks(approvalPoll); endpoint = null; activeEndpoint = null; routeSwitchError = null; switchingRoute = false; probingRoutes = false; routeProbes.clear(); unversionedComputerWeb = false; token = null; fingerprint = null; connectionRoutes = null; allowsEmbedded = false; claimID = null; paired = false; restoring = false; updatingConnection = false;
         computerVerified = false; failure = null; busy = false;
     }
     private void pair() {
@@ -2117,6 +2131,7 @@ public final class MainActivity extends Activity {
                     if (liveCheck && epoch != healthEpoch) { busy = false; requestConnectionCheck(true); return; }
                     if (hasWebFailure()) return;
                     receiveThemeAccent(themeAccent);
+                    unversionedComputerWeb = webRelease.isEmpty();
                     computerVerified = true;
                     routeSwitchError = null;
                     try {

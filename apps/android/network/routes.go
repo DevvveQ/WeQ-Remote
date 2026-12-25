@@ -177,6 +177,7 @@ type RouteProbeResult struct {
 	Endpoint  string `json:"endpoint"`
 	OK        bool   `json:"ok"`
 	LatencyMs int64  `json:"latencyMs"`
+	ConnectMs *int64 `json:"connectMs,omitempty"`
 	Error     string `json:"error"`
 }
 
@@ -191,9 +192,9 @@ func (n *Network) probeRoutes(stateDir, rawEndpoints, fingerprint, token string,
 		return "[]"
 	}
 	if timeoutMillis <= 0 {
-		timeoutMillis = 4000
-	} else if timeoutMillis > 10000 {
-		timeoutMillis = 10000
+		timeoutMillis = 8000
+	} else if timeoutMillis > 12000 {
+		timeoutMillis = 12000
 	}
 	timeout := time.Duration(timeoutMillis) * time.Millisecond
 	results := make([]RouteProbeResult, len(endpoints))
@@ -225,7 +226,12 @@ func probeSingleRoute(n *Network, stateDir, endpoint, fingerprint, token string,
 		res.Error = "缺少证书指纹"
 		return res
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), connectionCheckKey{}, true), timeout)
+	// 首拍包含冷建连与握手，次拍在同一连接上测热请求 RTT；总上限预留 4s 复用复测窗口。
+	totalBudget := timeout + 4*time.Second
+	if totalBudget > 12*time.Second {
+		totalBudget = 12 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), connectionCheckKey{}, true), totalBudget)
 	defer cancel()
 	var client *Client
 	var owned bool
@@ -281,12 +287,33 @@ func probeSingleRoute(n *Network, stateDir, endpoint, fingerprint, token string,
 	if owned {
 		defer client.Close()
 	}
+	firstCtx, firstCancel := context.WithTimeout(ctx, timeout)
+	defer firstCancel()
 	started := time.Now()
-	raw, err := client.requestContext(ctx, endpoint, "/v1/status", "GET", token, "")
+	raw, err := client.requestContext(firstCtx, endpoint, "/v1/status", "GET", token, "")
 	if err != nil {
-		res.Error = probeErrorMessage(ctx, err)
+		res.Error = probeErrorMessage(firstCtx, err)
 		return res
 	}
+	if reason := validateProbeStatus(raw); reason != "" {
+		res.Error = reason
+		return res
+	}
+	firstMs := time.Since(started).Milliseconds()
+	res.OK = true
+	warmCtx, warmCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer warmCancel()
+	warmStarted := time.Now()
+	if warmRaw, warmErr := client.requestContext(warmCtx, endpoint, "/v1/status", "GET", token, ""); warmErr == nil && validateProbeStatus(warmRaw) == "" {
+		res.LatencyMs = time.Since(warmStarted).Milliseconds()
+		res.ConnectMs = &firstMs
+		return res
+	}
+	res.LatencyMs = firstMs
+	return res
+}
+
+func validateProbeStatus(raw string) string {
 	var envelope struct {
 		Status int    `json:"status"`
 		Body   string `json:"body"`
@@ -298,24 +325,18 @@ func probeSingleRoute(n *Network, stateDir, endpoint, fingerprint, token string,
 		Online   bool   `json:"online"`
 	}
 	if json.Unmarshal([]byte(raw), &envelope) != nil {
-		res.Error = "响应不兼容"
-		return res
+		return "响应不兼容"
 	}
 	if envelope.Status == 401 {
-		res.Error = "未授权"
-		return res
+		return "未授权"
 	}
 	if envelope.Status < 200 || envelope.Status >= 300 {
-		res.Error = fmt.Sprintf("HTTP %d", envelope.Status)
-		return res
+		return fmt.Sprintf("HTTP %d", envelope.Status)
 	}
 	if json.Unmarshal([]byte(envelope.Body), &reply) != nil || reply.Product != "WeQ Remote" || reply.Protocol != 1 || reply.Scope != "status:read" || !reply.Online {
-		res.Error = "响应不兼容"
-		return res
+		return "响应不兼容"
 	}
-	res.OK = true
-	res.LatencyMs = time.Since(started).Milliseconds()
-	return res
+	return ""
 }
 
 func probeErrorMessage(ctx context.Context, err error) string {

@@ -221,8 +221,9 @@ struct RemoteView: View {
                                     switch probe {
                                     case .checking:
                                         Text("探测中…").font(.caption2).foregroundStyle(.secondary)
-                                    case .reachable(let ms):
-                                        Text("可达 · \(ms) ms").font(.caption2).foregroundStyle(Color(uiColor: .systemGreen))
+                                    case .reachable(let requestMs, let connectMs):
+                                        let label = connectMs.map { "可达 · \(requestMs) ms（建连 \($0) ms）" } ?? "可达 · \(requestMs) ms（含建连）"
+                                        Text(label).font(.caption2).foregroundStyle(Color(uiColor: .systemGreen))
                                     case .inactive(let reason):
                                         Text(reason).font(.caption2).foregroundStyle(.secondary)
                                     case .failed(let reason):
@@ -487,9 +488,10 @@ struct RemoteView: View {
     private var heroDetail: String {
         if model.code != nil { return "在电脑上核对校验码，并允许这台手机访问" }
         if model.webSession != nil, !model.webReady {
-            if let progress = model.webDownload { return progress.detail }
-            if let progress = model.webDevelopmentProgress { return progress.detail }
-            return model.computerAddress ?? "页面准备好后自动进入"
+            let note = model.unversionedComputerWeb && !model.hasCachedWeb ? "\n电脑未提供离线包（开发版或旧版），首次资源较多" : ""
+            if let progress = model.webDownload { return progress.detail + note }
+            if let progress = model.webDevelopmentProgress { return progress.detail + note }
+            return (model.computerAddress ?? "页面准备好后自动进入") + note
         }
         if model.busy { return model.computerAddress ?? "正在准备与电脑的连接" }
         if model.error != nil { return model.computerAddress ?? "" }

@@ -47,6 +47,7 @@ final class RemoteModel: ObservableObject {
     @Published private(set) var webLoadingStage = WebDownloadProgress.loadingMessage
     @Published private(set) var webDownload: WebDownloadProgress?
     @Published private(set) var webDevelopmentProgress: WebDevelopmentProgress?
+    @Published private(set) var unversionedComputerWeb = false
     @Published private(set) var rememberedComputer = false
     @Published private(set) var savedComputers = SavedComputers()
     @Published private(set) var addingComputer = false
@@ -93,7 +94,7 @@ final class RemoteModel: ObservableObject {
     private var credentialsReadable = true
     @Published private(set) var credentialsError: CredentialLoadError?
     enum RouteProbeState: Equatable {
-        case checking, reachable(Int), inactive(String), failed(String)
+        case checking, reachable(requestMs: Int, connectMs: Int?), inactive(String), failed(String)
     }
     @Published private(set) var routeProbes: [URL: RouteProbeState] = [:]
     @Published private(set) var probingRoutes = false
@@ -257,7 +258,8 @@ final class RemoteModel: ObservableObject {
         } else {
             mode = "自动（并发探测）"
         }
-        return "连接：\(api == nil ? "未连接" : health.status)\n电脑：\(api?.endpoint.absoluteString ?? selectedComputer?.label ?? "未选择")\n连接方式：\(connectionRoute)\n选路模式：\(mode)\nTailscale：\(tailscaleStatus)\n最近成功：\(checked)\n请求耗时：\(latency)\n\(versionInfo)"
+        let webReleaseNote = unversionedComputerWeb ? "\n页面版本：开发版或旧版（无离线包，首次加载较多）" : ""
+        return "连接：\(api == nil ? "未连接" : health.status)\n电脑：\(api?.endpoint.absoluteString ?? selectedComputer?.label ?? "未选择")\n连接方式：\(connectionRoute)\n选路模式：\(mode)\nTailscale：\(tailscaleStatus)\n最近成功：\(checked)\n请求耗时：\(latency)\(webReleaseNote)\n\(versionInfo)"
     }
 
     func retryLoadCredentials() {
@@ -296,13 +298,20 @@ final class RemoteModel: ObservableObject {
                         let reason = (message == "未启动" || message == "已连接") ? "内嵌网络未启动" : message
                         return (url, .inactive(reason))
                     }
-                    let start = ContinuousClock.now
                     do {
-                        let probeAPI = try await self.connectionAPI(endpoint: url, fingerprint: pin, timeout: 4)
+                        // 首拍含冷建连与握手（8s 上限），次拍复用同一连接测热请求 RTT（4s 上限）。
+                        let probeAPI = try await self.connectionAPI(endpoint: url, fingerprint: pin, timeout: 12)
                         defer { probeAPI.session.invalidateAndCancel() }
-                        let value: ComputerStatus = try await probeAPI.request("v1/status", token: token, timeout: 4)
+                        let connectStart = ContinuousClock.now
+                        let value: ComputerStatus = try await probeAPI.request("v1/status", token: token, timeout: 8)
                         try value.validate()
-                        return (url, .reachable(elapsedMillis(ContinuousClock.now - start)))
+                        let connectMs = elapsedMillis(ContinuousClock.now - connectStart)
+                        let warmStart = ContinuousClock.now
+                        if let warm: ComputerStatus = try? await probeAPI.request("v1/status", token: token, timeout: 4),
+                           (try? warm.validate()) != nil {
+                            return (url, .reachable(requestMs: elapsedMillis(ContinuousClock.now - warmStart), connectMs: connectMs))
+                        }
+                        return (url, .reachable(requestMs: connectMs, connectMs: nil))
                     } catch {
                         return (url, .failed(routeProbeErrorMessage(error)))
                     }
@@ -363,6 +372,7 @@ final class RemoteModel: ObservableObject {
             failure = nil
             latency = selection.latencyMillis
             checkedAt = Date()
+            unversionedComputerWeb = selection.status?.webRelease == nil
             acceptThemeAccent(selection.status)
             refreshConnectionRoutes(selection.status?.connectionRoutes, active: selection.api.endpoint, token: saved.token)
             health.succeeded(at: Date(), latency: selection.latencyMillis)
@@ -1105,6 +1115,7 @@ final class RemoteModel: ObservableObject {
             }
             guard generation == revision, !Task.isCancelled else { return }
             checkedAt = Date()
+            unversionedComputerWeb = status.webRelease == nil
             acceptThemeAccent(status)
             refreshConnectionRoutes(status.connectionRoutes, active: api.endpoint, token: credential.token)
             try await prepareWeb(api: api, token: credential.token, pin: fingerprint, status: status, generation: generation)
@@ -1128,6 +1139,7 @@ final class RemoteModel: ObservableObject {
                         guard generation == revision else { replacement.api.session.invalidateAndCancel(); return }
                         let pin = replacement.api.endpoint.scheme == "https" ? routeFingerprint : nil
                         checkedAt = Date()
+                        unversionedComputerWeb = replacement.status?.webRelease == nil
                         acceptThemeAccent(replacement.status)
                         try await prepareWeb(api: replacement.api, token: credential.token, pin: pin, status: replacement.status, generation: generation)
                         guard generation == revision, failure?.kind.retriesWeb != true else { return }
@@ -1192,6 +1204,7 @@ final class RemoteModel: ObservableObject {
             }
             latency = selection.latencyMillis
             checkedAt = Date()
+            unversionedComputerWeb = selection.status?.webRelease == nil
             if health.warning != nil { connectionRecovery += 1 }
             if foregroundPending {
                 foregroundPending = false
@@ -1263,6 +1276,7 @@ final class RemoteModel: ObservableObject {
         health = ConnectionHealth()
         webDownload = nil
         webDevelopmentProgress = nil
+        unversionedComputerWeb = false
         routeProbes.removeAll()
         probingRoutes = false
         switchingRoute = false
