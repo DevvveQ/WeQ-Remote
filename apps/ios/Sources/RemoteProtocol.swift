@@ -112,6 +112,97 @@ struct PairingInvitation: Equatable {
               let a = Int(parts[0]), let b = Int(parts[1]), let c = Int(parts[2]), let d = Int(parts[3]) else { return false }
         return a == 100 && (64...127).contains(b) && (0...255).contains(c) && (0...255).contains(d)
     }
+
+    enum ManualEndpointError: LocalizedError, Equatable {
+        case empty
+        case unsupportedScheme
+        case invalidFormat
+        case missingOrInvalidPort
+        case disallowedHost
+        case missingFingerprint
+        case httpRequiresTailnet
+        case embeddedNotAllowed
+
+        var errorDescription: String? {
+            switch self {
+            case .empty:
+                return "请输入电脑地址，例如 192.168.1.8:7691"
+            case .unsupportedScheme:
+                return "仅支持 https:// 或 http:// 地址"
+            case .invalidFormat:
+                return "地址格式无效，请仅填写协议、IP 和端口"
+            case .missingOrInvalidPort:
+                return "请填写有效端口（1–65535），例如 192.168.1.8:7691"
+            case .disallowedHost:
+                return "仅支持局域网私有 IPv4 或 Tailscale 地址（100.64.0.0/10）"
+            case .missingFingerprint:
+                return "当前配对缺少证书指纹，无法添加 HTTPS 地址，请先更新连接资料"
+            case .httpRequiresTailnet:
+                return "HTTP 仅支持内嵌 Tailscale 地址（100.64.0.0/10），局域网请使用 https://"
+            case .embeddedNotAllowed:
+                return "当前配对未启用内嵌 Tailscale，请使用 https:// 地址"
+            }
+        }
+    }
+
+    static func normalizeManualEndpoint(_ raw: String, hasFingerprint: Bool, allowsEmbedded: Bool) -> Result<URL, ManualEndpointError> {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return .failure(.empty) }
+        guard text.utf8.count <= 256, !text.contains(where: \.isWhitespace) else {
+            return .failure(.invalidFormat)
+        }
+        let candidate: String
+        if let range = text.range(of: "://") {
+            let scheme = text[..<range.lowerBound].lowercased()
+            guard scheme == "https" || scheme == "http" else { return .failure(.unsupportedScheme) }
+            candidate = scheme + "://" + text[range.upperBound...]
+        } else {
+            let defaultScheme = (hasFingerprint || !allowsEmbedded) ? "https" : "http"
+            candidate = defaultScheme + "://" + text
+        }
+        var cleaned = candidate
+        if let schemeEnd = cleaned.range(of: "://")?.upperBound {
+            let afterScheme = cleaned[schemeEnd...]
+            if !afterScheme.contains("?"), !afterScheme.contains("#"),
+               let firstSlash = afterScheme.firstIndex(of: "/") {
+                let tail = afterScheme[firstSlash...]
+                if tail.allSatisfy({ $0 == "/" }) {
+                    cleaned = String(cleaned[..<firstSlash])
+                }
+            }
+        }
+        // 在构造 URLComponents 前检查显式端口，避免非法端口号直接返回 nil 导致误报格式错误。
+        if let schemeRange = cleaned.range(of: "://") {
+            let authority = String(cleaned[schemeRange.upperBound...])
+            if authority.contains("/") || authority.contains("?") || authority.contains("#") || authority.contains("@") {
+                return .failure(.invalidFormat)
+            }
+            let pieces = authority.split(separator: ":", omittingEmptySubsequences: false)
+            guard pieces.count == 2 else { return .failure(.missingOrInvalidPort) }
+            guard let port = Int(pieces[1]), (1...65535).contains(port), String(port) == pieces[1] else {
+                return .failure(.missingOrInvalidPort)
+            }
+        }
+        guard let components = URLComponents(string: cleaned),
+              let scheme = components.scheme?.lowercased(),
+              components.user == nil, components.password == nil,
+              components.path.isEmpty, components.query == nil, components.fragment == nil,
+              let host = components.host, !host.isEmpty,
+              let port = components.port, (1...65535).contains(port),
+              let url = URL(string: "\(scheme)://\(host):\(port)") else {
+            return .failure(.invalidFormat)
+        }
+        if scheme == "https" {
+            guard isDirectEndpoint(url) else { return .failure(.disallowedHost) }
+            guard hasFingerprint else { return .failure(.missingFingerprint) }
+            return .success(url)
+        } else if scheme == "http" {
+            guard isTailnetEndpoint(url) else { return .failure(.httpRequiresTailnet) }
+            guard allowsEmbedded else { return .failure(.embeddedNotAllowed) }
+            return .success(url)
+        }
+        return .failure(.unsupportedScheme)
+    }
 }
 
 struct DeviceCredential {
@@ -157,6 +248,8 @@ func routeProbeErrorMessage(_ error: Error) -> String {
 }
 
 struct SavedConnection: Codable, Identifiable {
+    static let maxManualEndpoints = 8
+
     let endpoint: URL
     let token: String
     let fingerprint: String?
@@ -166,22 +259,40 @@ struct SavedConnection: Codable, Identifiable {
     let enrollmentState: String?
     var name: String?
     var preferredEndpoint: URL?
+    var manualEndpoints: [URL]?
     var id: String { token }
     var label: String { name ?? address }
     var address: String { endpoint.host.map { host in endpoint.port.map { "\(host):\($0)" } ?? host } ?? endpoint.absoluteString }
+    var hasFingerprint: Bool { (routeFingerprint ?? fingerprint) != nil }
     var canUseEmbedded: Bool {
         allowsEmbedded ?? (endpoints ?? [endpoint]).contains(where: PairingInvitation.isTailnetEndpoint)
     }
-    var availableEndpoints: [URL] {
+    var reportedEndpoints: [URL] {
         var result: [URL] = []
         for candidate in (endpoints ?? [endpoint]) where canUseEmbedded || candidate.scheme == "https" {
             if !result.contains(candidate) { result.append(candidate) }
         }
         return result
     }
+    var validManualEndpoints: [URL] {
+        let reported = Set(reportedEndpoints)
+        var result: [URL] = []
+        for candidate in (manualEndpoints ?? []) {
+            let allowed = (PairingInvitation.isDirectEndpoint(candidate) && hasFingerprint)
+                || (PairingInvitation.isTailnetEndpoint(candidate) && canUseEmbedded)
+            if allowed && !reported.contains(candidate) && !result.contains(candidate) {
+                result.append(candidate)
+                if result.count == Self.maxManualEndpoints { break }
+            }
+        }
+        return result
+    }
+    var availableEndpoints: [URL] {
+        reportedEndpoints + validManualEndpoints
+    }
     var validPreferredEndpoint: URL? {
         guard let preferredEndpoint else { return nil }
-        if PairingInvitation.isDirectEndpoint(preferredEndpoint) { return preferredEndpoint }
+        if PairingInvitation.isDirectEndpoint(preferredEndpoint) && hasFingerprint { return preferredEndpoint }
         if PairingInvitation.isTailnetEndpoint(preferredEndpoint) && canUseEmbedded { return preferredEndpoint }
         return nil
     }
@@ -192,25 +303,57 @@ struct SavedConnection: Codable, Identifiable {
 
     init(endpoint: URL, token: String, fingerprint: String?, endpoints: [URL]? = nil,
          routeFingerprint: String? = nil, allowsEmbedded: Bool? = nil, enrollmentState: String? = nil,
-         name: String? = nil, preferredEndpoint: URL? = nil) {
+         name: String? = nil, preferredEndpoint: URL? = nil, manualEndpoints: [URL]? = nil) {
         self.endpoint = endpoint; self.token = token; self.fingerprint = fingerprint
         self.endpoints = endpoints; self.routeFingerprint = routeFingerprint
         self.allowsEmbedded = allowsEmbedded
         self.enrollmentState = enrollmentState
         self.name = name
         self.preferredEndpoint = preferredEndpoint
+        self.manualEndpoints = manualEndpoints?.isEmpty == true ? nil : manualEndpoints
     }
 
     func updatingRoutes(from invitation: PairingInvitation, selected endpoint: URL, enrollmentState: String? = nil) throws -> SavedConnection {
         guard invitation.endpoints.contains(endpoint) else { throw RemoteError.invitation }
-        let keptPreferred = preferredEndpoint.flatMap { invitation.endpoints.contains($0) ? $0 : nil }
+        let newHasFingerprint = invitation.fingerprint != nil
+        let newAllowsEmbedded = invitation.endpoints.contains(where: PairingInvitation.isTailnetEndpoint)
+        let keptManual = (manualEndpoints ?? []).filter { candidate in
+            !invitation.endpoints.contains(candidate) && (
+                (PairingInvitation.isDirectEndpoint(candidate) && newHasFingerprint)
+                || (PairingInvitation.isTailnetEndpoint(candidate) && newAllowsEmbedded)
+            )
+        }
+        let keptPreferred = preferredEndpoint.flatMap { (invitation.endpoints.contains($0) || keptManual.contains($0)) ? $0 : nil }
         let updated = SavedConnection(endpoint: endpoint, token: token,
                                       fingerprint: endpoint.scheme == "https" ? invitation.fingerprint : nil,
                                       endpoints: invitation.isMultiRoute ? invitation.endpoints : nil,
                                       routeFingerprint: invitation.isMultiRoute ? invitation.fingerprint : nil,
-                                      enrollmentState: enrollmentState, name: name, preferredEndpoint: keptPreferred)
+                                      enrollmentState: enrollmentState, name: name, preferredEndpoint: keptPreferred,
+                                      manualEndpoints: keptManual.isEmpty ? nil : keptManual)
         try updated.validate()
         return updated
+    }
+
+    func addingManualEndpoint(_ url: URL) -> SavedConnection? {
+        guard !availableEndpoints.contains(url) else { return nil }
+        let existing = validManualEndpoints
+        guard existing.count < Self.maxManualEndpoints else { return nil }
+        let allowed = (PairingInvitation.isDirectEndpoint(url) && hasFingerprint)
+            || (PairingInvitation.isTailnetEndpoint(url) && canUseEmbedded)
+        guard allowed else { return nil }
+        var copy = self
+        copy.manualEndpoints = existing + [url]
+        return copy
+    }
+
+    func removingManualEndpoint(_ url: URL) -> SavedConnection {
+        var copy = self
+        let remaining = (manualEndpoints ?? []).filter { $0 != url }
+        copy.manualEndpoints = remaining.isEmpty ? nil : remaining
+        if copy.preferredEndpoint == url {
+            copy.preferredEndpoint = nil
+        }
+        return copy
     }
 
     func validate() throws {
@@ -223,8 +366,14 @@ struct SavedConnection: Codable, Identifiable {
                   routeFingerprint?.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil,
                   fingerprint == (endpoint.scheme == "https" ? routeFingerprint : nil) else { throw RemoteError.credential }
         } else if routeFingerprint != nil { throw RemoteError.credential }
+        if let manualEndpoints {
+            guard manualEndpoints.count <= Self.maxManualEndpoints, Set(manualEndpoints).count == manualEndpoints.count,
+                  manualEndpoints.allSatisfy({ (PairingInvitation.isDirectEndpoint($0) && hasFingerprint) || (PairingInvitation.isTailnetEndpoint($0) && canUseEmbedded) }) else {
+                throw RemoteError.credential
+            }
+        }
         if let preferredEndpoint,
-           !(PairingInvitation.isDirectEndpoint(preferredEndpoint) || (PairingInvitation.isTailnetEndpoint(preferredEndpoint) && canUseEmbedded)) {
+           !((PairingInvitation.isDirectEndpoint(preferredEndpoint) && hasFingerprint) || (PairingInvitation.isTailnetEndpoint(preferredEndpoint) && canUseEmbedded)) {
             throw RemoteError.credential
         }
         if let enrollmentState, enrollmentState.range(of: "\\AWeQRemoteNetwork-Enrolled-[a-f0-9]{64}\\z", options: .regularExpression) == nil {
@@ -347,14 +496,14 @@ struct RemoteConnectionRoutes: Decodable {
     let endpoints: [URL]
     let fingerprint: String
 
-    func updatedEndpoints(active: URL, knownPin: String?, allowsEmbedded: Bool) -> [URL]? {
+    func updatedEndpoints(active: URL, knownPin: String?, allowsEmbedded: Bool, preserveActiveInReported: Bool = true) -> [URL]? {
         guard knownPin == nil || knownPin == fingerprint,
               fingerprint.range(of: "\\A[a-f0-9]{64}\\z", options: .regularExpression) != nil,
               endpoints.count <= 8, Set(endpoints).count == endpoints.count,
               endpoints.allSatisfy({ PairingInvitation.isDirectEndpoint($0) || PairingInvitation.isTailnetEndpoint($0) }),
               PairingInvitation.isDirectEndpoint(active) || PairingInvitation.isTailnetEndpoint(active) else { return nil }
         var routes = endpoints.filter { allowsEmbedded || $0.scheme == "https" }
-        if !routes.contains(active) {
+        if (preserveActiveInReported || routes.isEmpty) && !routes.contains(active) {
             if routes.count == 8 { routes.removeLast() }
             routes.append(active)
         }

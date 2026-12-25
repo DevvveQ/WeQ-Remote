@@ -1,4 +1,5 @@
 import AVFoundation
+import PhotosUI
 import SwiftUI
 import VisionKit
 import WebKit
@@ -54,6 +55,16 @@ struct RemoteView: View {
     @State private var scanning = false
     @State private var scannerUpdatesConnection = false
     @State private var cameraError = false
+    @State private var photoPickerPresented = false
+    @State private var photoUpdatesConnection = false
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var scannerPickedPhoto: PhotosPickerItem?
+    @State private var decodingPhotoQR = false
+    @State private var photoDecodeTask: Task<Void, Never>?
+    @State private var scannerPhotoError: String?
+    @State private var showingAddRoute = false
+    @State private var newRouteText = ""
+    @State private var newRouteError: String?
     @State private var deletingComputer: SavedConnection?
     @State private var renamingComputer: SavedConnection?
     @State private var renameText = ""
@@ -167,9 +178,11 @@ struct RemoteView: View {
 
     private var routesView: some View {
         let current = model.selectedComputer
-        let reported = current?.availableEndpoints ?? []
+        let reported = current?.reportedEndpoints ?? []
+        let manual = Set(model.manualEndpoints)
         let preferred = model.preferredEndpoint
         let active = model.activeEndpoint
+        let hasManual = !manual.isEmpty
         return List {
             if let switchError = model.routeSwitchError {
                 Section {
@@ -193,11 +206,12 @@ struct RemoteView: View {
             } footer: {
                 Text("手动固定某条地址后，连不上时不会自动回退到其他线路，可随时切回自动。")
             }
-            Section("已保存地址") {
+            Section {
                 ForEach(model.availableEndpoints, id: \.self) { url in
                     let isSelected = url == preferred
                     let isInUse = model.connected && url == active
-                    let isMissing = !reported.contains(url)
+                    let isManual = manual.contains(url)
+                    let isMissing = !isManual && !reported.contains(url)
                     Button {
                         Task { await model.selectRoutePreference(url) }
                     } label: {
@@ -210,6 +224,12 @@ struct RemoteView: View {
                                             .foregroundStyle(accent)
                                             .padding(.horizontal, 6).padding(.vertical, 1)
                                             .background(accent.opacity(0.14), in: Capsule())
+                                    }
+                                    if isManual {
+                                        Text("手动").font(.caption2.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6).padding(.vertical, 1)
+                                            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                                     }
                                     if isMissing {
                                         Text("电脑当前未上报").font(.caption2)
@@ -236,9 +256,41 @@ struct RemoteView: View {
                         }
                     }
                     .disabled(model.switchingRoute || model.pairingInProgress)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        if isManual {
+                            Button("移除", role: .destructive) {
+                                Task { await model.removeManualEndpoint(url) }
+                            }
+                            .disabled(model.switchingRoute || model.pairingInProgress)
+                        }
+                    }
+                    .contextMenu {
+                        if isManual {
+                            Button(role: .destructive) {
+                                Task { await model.removeManualEndpoint(url) }
+                            } label: {
+                                Label("移除手动地址", systemImage: "trash")
+                            }
+                            .disabled(model.switchingRoute || model.pairingInProgress)
+                        }
+                    }
+                }
+            } header: {
+                Text("已保存地址")
+            } footer: {
+                if hasManual {
+                    Text("左滑或长按手动添加的地址可移除。")
                 }
             }
             Section {
+                Button {
+                    newRouteText = ""
+                    newRouteError = nil
+                    showingAddRoute = true
+                } label: {
+                    Label("手动添加地址", systemImage: "plus.circle")
+                }
+                .disabled(model.switchingRoute || model.pairingInProgress || model.manualEndpoints.count >= SavedConnection.maxManualEndpoints)
                 Button {
                     Task { await model.probeAllRoutes() }
                 } label: {
@@ -253,6 +305,69 @@ struct RemoteView: View {
         }
         .navigationTitle("连接方式与地址")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showingAddRoute) { addRouteSheet }
+    }
+
+    private var addRouteSheet: some View {
+        let hasFingerprint = model.selectedComputer?.hasFingerprint == true
+        let canUseEmbedded = model.selectedComputer?.canUseEmbedded == true
+        let placeholder = hasFingerprint ? "例如 192.168.1.8:7691" : "例如 http://100.64.0.1:7691"
+        let hint: String = {
+            if hasFingerprint && canUseEmbedded {
+                return "支持局域网私有 IPv4 或 Tailscale 地址，省略协议默认 https://；内嵌 Tailscale 请以 http:// 开头。将复用当前电脑的证书指纹与授权。"
+            }
+            if hasFingerprint {
+                return "支持局域网私有 IPv4 或系统 Tailscale 地址，省略协议默认 https://。将复用当前电脑的证书指纹与授权。"
+            }
+            return "当前为旧版内嵌配对，仅支持 http://100.64.x.x:端口 地址。"
+        }()
+        return NavigationStack {
+            Form {
+                Section {
+                    TextField(placeholder, text: $newRouteText)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+                        .submitLabel(.done)
+                        .onSubmit { submitManualRoute() }
+                        .onChange(of: newRouteText) { _, _ in
+                            if newRouteError != nil { newRouteError = nil }
+                        }
+                        .accessibilityIdentifier("manualRouteInput")
+                    if let newRouteError {
+                        Text(newRouteError)
+                            .font(.footnote)
+                            .foregroundStyle(Color(uiColor: .systemRed))
+                    }
+                } header: {
+                    Text("电脑地址")
+                } footer: {
+                    Text(hint)
+                }
+            }
+            .navigationTitle("添加电脑地址")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showingAddRoute = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("添加") { submitManualRoute() }
+                        .disabled(newRouteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .tint(accent)
+        .presentationDetents([.medium])
+    }
+
+    private func submitManualRoute() {
+        if let error = model.addManualEndpoint(newRouteText) {
+            newRouteError = error
+        } else {
+            showingAddRoute = false
+        }
     }
 
     private var themeAccentSection: some View {
@@ -354,11 +469,51 @@ struct RemoteView: View {
                 ScannerView(onScan: { model.invitationText = $0; scanning = false; pair(updating: scannerUpdatesConnection) }, onError: { scanning = false; cameraError = true })
                     .ignoresSafeArea(edges: .bottom)
                     .navigationTitle("扫描配对码").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { scanning = false } } }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("取消") { scanning = false } }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            PhotosPicker(selection: $scannerPickedPhoto, matching: .images) {
+                                Label("相册", systemImage: "photo.on.rectangle")
+                            }
+                            .disabled(decodingPhotoQR)
+                        }
+                    }
+                    .alert("无法识别配对码", isPresented: Binding(get: { scannerPhotoError != nil }, set: { if !$0 { scannerPhotoError = nil } })) {
+                        Button("好", role: .cancel) {}
+                    } message: {
+                        Text(scannerPhotoError ?? "")
+                    }
+            }
+            .tint(accent)
+        }
+        .onChange(of: scanning) { _, isPresented in
+            if !isPresented {
+                photoDecodeTask?.cancel()
+                photoDecodeTask = nil
+                decodingPhotoQR = false
+                scannerPhotoError = nil
             }
         }
-        .alert("相机不可用", isPresented: $cameraError) { Button("好", role: .cancel) {} }
-            message: { Text("可在系统设置中允许相机访问，或粘贴电脑的配对链接。") }
+        .photosPicker(isPresented: $photoPickerPresented, selection: $pickedPhoto, matching: .images)
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            pickedPhoto = nil
+            decodePickedPhoto(item, updating: photoUpdatesConnection, fromScanner: false)
+        }
+        .onChange(of: scannerPickedPhoto) { _, item in
+            guard let item else { return }
+            scannerPickedPhoto = nil
+            decodePickedPhoto(item, updating: scannerUpdatesConnection, fromScanner: true)
+        }
+        .alert("相机不可用", isPresented: $cameraError) {
+            Button("取消", role: .cancel) {}
+            Button("从相册选择") {
+                photoUpdatesConnection = scannerUpdatesConnection
+                photoPickerPresented = true
+            }
+        } message: {
+            Text("可在系统设置中允许相机访问，或从相册选择二维码图片、粘贴配对链接。")
+        }
         .alert("删除电脑？", isPresented: Binding(get: { deletingComputer != nil }, set: { if !$0 { deletingComputer = nil } }), presenting: deletingComputer) { computer in
             Button("取消", role: .cancel) {}
             Button("删除电脑", role: .destructive) { model.forget(id: computer.id) }
@@ -498,7 +653,7 @@ struct RemoteView: View {
         if !model.addingComputer, let computer = model.selectedComputer {
             return computer.name == nil ? "已保存的电脑" : computer.address
         }
-        return "在电脑上的 WeQ 生成配对码，扫码或粘贴链接即可连接"
+        return "在电脑上的 WeQ 生成配对码，扫码、选图或粘贴链接即可连接"
     }
 
     private var hero: some View {
@@ -640,8 +795,11 @@ struct RemoteView: View {
         let showsCachedWeb = model.hasCachedWeb && !model.isConnecting
         VStack(spacing: 12) {
             if model.addingComputer {
-                if canPair { scanButton; linkField }
+                if canPair { scanActionRow; linkField }
                 Button("取消添加电脑") {
+                    photoDecodeTask?.cancel()
+                    photoDecodeTask = nil
+                    decodingPhotoQR = false
                     pairingTask?.cancel()
                     model.cancelAddingComputer()
                 }.frame(minHeight: 44)
@@ -660,7 +818,7 @@ struct RemoteView: View {
                     .accessibilityHidden(!showsCachedWeb)
                 }
             } else if canPair {
-                scanButton
+                scanActionRow
                 linkField
             }
         }
@@ -668,6 +826,38 @@ struct RemoteView: View {
 
     private var canPair: Bool {
         model.code == nil && (model.addingComputer || !model.rememberedComputer) && !model.paired
+    }
+
+    private var scanActionRow: some View {
+        HStack(spacing: 10) {
+            scanButton
+            albumButton
+        }
+    }
+
+    private var albumButton: some View {
+        Button {
+            pairingTask?.cancel()
+            model.preparePairing()
+            photoUpdatesConnection = false
+            photoPickerPresented = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "photo.on.rectangle").font(.system(size: 18, weight: .medium))
+                Text("相册").font(.headline)
+            }
+            .foregroundStyle(accent)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 18)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5))
+            .contentShape(RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(PressableButtonStyle(reduceMotion: reduceMotion))
+        .accessibilityLabel("从相册选择二维码")
+        .accessibilityIdentifier("pickPairingPhoto")
+        .disabled(model.busy || decodingPhotoQR)
+        .opacity(model.busy || decodingPhotoQR ? 0.55 : 1)
     }
 
     private var scanButton: some View {
@@ -686,8 +876,8 @@ struct RemoteView: View {
         }
         .buttonStyle(PressableButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(needsAuthorization ? "重新配对" : "扫码")
-        .disabled(model.busy)
-        .opacity(model.busy ? 0.55 : 1)
+        .disabled(model.busy || decodingPhotoQR)
+        .opacity(model.busy || decodingPhotoQR ? 0.55 : 1)
     }
 
     private var linkField: some View {
@@ -757,15 +947,57 @@ struct RemoteView: View {
         network.beginStop()
     }
 
+    private func decodePickedPhoto(_ item: PhotosPickerItem, updating: Bool, fromScanner: Bool) {
+        guard !decodingPhotoQR else { return }
+        photoDecodeTask?.cancel()
+        decodingPhotoQR = true
+        photoDecodeTask = Task {
+            defer {
+                decodingPhotoQR = false
+                photoDecodeTask = nil
+            }
+            let data = try? await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled, !fromScanner || scanning else { return }
+            guard let data else {
+                let message = QRCodeImageError.unreadableImage.localizedDescription
+                if fromScanner { scannerPhotoError = message }
+                else if updating { model.showVerificationError(message) }
+                else { model.showPairingError(message) }
+                return
+            }
+            let result = await Task.detached(priority: .userInitiated) {
+                QRCodeImageDecoder.decodePairingInvitation(from: data)
+            }.value
+            guard !Task.isCancelled, !fromScanner || scanning else { return }
+            switch result {
+            case .success(let invitation):
+                if fromScanner { scanning = false }
+                if !updating { model.preparePairing() }
+                model.invitationText = invitation
+                pair(updating: updating)
+            case .failure(let error):
+                let message = error.localizedDescription
+                if fromScanner { scannerPhotoError = message }
+                else if updating { model.showVerificationError(message) }
+                else { model.showPairingError(message) }
+            }
+        }
+    }
+
     private func scan(updating: Bool = false) async {
+        photoDecodeTask?.cancel()
+        photoDecodeTask = nil
+        decodingPhotoQR = false
+        scannerPhotoError = nil
         pairingTask?.cancel()
         scannerUpdatesConnection = updating
-        if updating {
-            model.disconnect()
-        } else { model.preparePairing() }
+        if !updating { model.preparePairing() }
         let allowed = await AVCaptureDevice.requestAccess(for: .video)
-        if allowed && DataScannerViewController.isSupported && DataScannerViewController.isAvailable { scanning = true }
-        else { cameraError = true }
+        if allowed && DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
+            scanning = true
+        } else {
+            cameraError = true
+        }
     }
 }
 

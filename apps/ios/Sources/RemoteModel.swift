@@ -102,11 +102,21 @@ final class RemoteModel: ObservableObject {
     @Published private(set) var routeSwitchError: String?
     var activeEndpoint: URL? { api?.endpoint }
     var preferredEndpoint: URL? { selectedComputer?.validPreferredEndpoint }
+    var reportedEndpoints: [URL] { selectedComputer?.reportedEndpoints ?? [] }
+    var manualEndpoints: [URL] { selectedComputer?.validManualEndpoints ?? [] }
     var availableEndpoints: [URL] {
         guard let selected = selectedComputer else { return [] }
         var list = selected.availableEndpoints
         if let preferred = selected.validPreferredEndpoint, !list.contains(preferred) { list.append(preferred) }
         return list
+    }
+
+    func showPairingError(_ detail: String) {
+        failure = .init(kind: .pairing, detail: detail)
+    }
+
+    func showVerificationError(_ detail: String) {
+        failure = .init(kind: .verification, detail: detail)
     }
 
     func monitorConnectionHealth() async {
@@ -278,6 +288,44 @@ final class RemoteModel: ObservableObject {
         updateCachedWebAvailability()
     }
 
+    private func probeSingleRoute(_ url: URL, token: String, pin: String?, enrollment: String?) async -> RouteProbeState {
+        if url.scheme == "http" && !network.hasRunningNode(for: enrollment) {
+            let message = network.message
+            if message == "网络连接失败，请重试" {
+                return .failed(message)
+            }
+            let reason = (message == "未启动" || message == "已连接") ? "内嵌网络未启动" : message
+            return .inactive(reason)
+        }
+        do {
+            // 首拍含冷建连与握手（8s 上限），次拍复用同一连接测热请求 RTT（4s 上限）。
+            let probeAPI = try await connectionAPI(endpoint: url, fingerprint: pin, timeout: 12)
+            defer { probeAPI.session.invalidateAndCancel() }
+            let connectStart = ContinuousClock.now
+            let value: ComputerStatus = try await probeAPI.request("v1/status", token: token, timeout: 8)
+            try value.validate()
+            let connectMs = elapsedMillis(ContinuousClock.now - connectStart)
+            let warmStart = ContinuousClock.now
+            if let warm: ComputerStatus = try? await probeAPI.request("v1/status", token: token, timeout: 4),
+               (try? warm.validate()) != nil {
+                return .reachable(requestMs: elapsedMillis(ContinuousClock.now - warmStart), connectMs: connectMs)
+            }
+            return .reachable(requestMs: connectMs, connectMs: nil)
+        } catch {
+            return .failed(routeProbeErrorMessage(error))
+        }
+    }
+
+    func probeRoute(_ url: URL) async {
+        guard let saved = selectedComputer, availableEndpoints.contains(url) else { return }
+        let savedID = saved.id
+        routeProbes[url] = .checking
+        let state = await probeSingleRoute(url, token: saved.token, pin: saved.routeFingerprint ?? saved.fingerprint, enrollment: saved.enrollmentState)
+        if selectedComputer?.id == savedID && availableEndpoints.contains(url) {
+            routeProbes[url] = state
+        }
+    }
+
     func probeAllRoutes() async {
         guard let saved = selectedComputer, !probingRoutes else { return }
         let list = availableEndpoints
@@ -290,31 +338,7 @@ final class RemoteModel: ObservableObject {
         let results = await withTaskGroup(of: (URL, RouteProbeState).self, returning: [URL: RouteProbeState].self) { group in
             for url in list {
                 group.addTask { @MainActor in
-                    if url.scheme == "http" && !self.network.hasRunningNode(for: enrollment) {
-                        let message = self.network.message
-                        if message == "网络连接失败，请重试" {
-                            return (url, .failed(message))
-                        }
-                        let reason = (message == "未启动" || message == "已连接") ? "内嵌网络未启动" : message
-                        return (url, .inactive(reason))
-                    }
-                    do {
-                        // 首拍含冷建连与握手（8s 上限），次拍复用同一连接测热请求 RTT（4s 上限）。
-                        let probeAPI = try await self.connectionAPI(endpoint: url, fingerprint: pin, timeout: 12)
-                        defer { probeAPI.session.invalidateAndCancel() }
-                        let connectStart = ContinuousClock.now
-                        let value: ComputerStatus = try await probeAPI.request("v1/status", token: token, timeout: 8)
-                        try value.validate()
-                        let connectMs = elapsedMillis(ContinuousClock.now - connectStart)
-                        let warmStart = ContinuousClock.now
-                        if let warm: ComputerStatus = try? await probeAPI.request("v1/status", token: token, timeout: 4),
-                           (try? warm.validate()) != nil {
-                            return (url, .reachable(requestMs: elapsedMillis(ContinuousClock.now - warmStart), connectMs: connectMs))
-                        }
-                        return (url, .reachable(requestMs: connectMs, connectMs: nil))
-                    } catch {
-                        return (url, .failed(routeProbeErrorMessage(error)))
-                    }
+                    (url, await self.probeSingleRoute(url, token: token, pin: pin, enrollment: enrollment))
                 }
             }
             var collected: [URL: RouteProbeState] = [:]
@@ -322,15 +346,73 @@ final class RemoteModel: ObservableObject {
             return collected
         }
         if selectedComputer?.id == saved.id {
-            routeProbes = results
+            let currentSet = Set(availableEndpoints)
+            var merged = routeProbes.filter { currentSet.contains($0.key) }
+            for (url, state) in results where currentSet.contains(url) {
+                merged[url] = state
+            }
+            routeProbes = merged
         }
         probingRoutes = false
     }
 
+    func addManualEndpoint(_ raw: String) -> String? {
+        guard !pairingInProgress, !switchingRoute, let saved = selectedComputer else {
+            return "当前状态暂时无法添加地址。"
+        }
+        let url: URL
+        switch PairingInvitation.normalizeManualEndpoint(raw, hasFingerprint: saved.hasFingerprint, allowsEmbedded: saved.canUseEmbedded) {
+        case .success(let normalized):
+            url = normalized
+        case .failure(let error):
+            return error.localizedDescription
+        }
+        if saved.availableEndpoints.contains(url) {
+            return "该地址已在列表中。"
+        }
+        if saved.validManualEndpoints.count >= SavedConnection.maxManualEndpoints {
+            return "最多添加 \(SavedConnection.maxManualEndpoints) 个手动地址。"
+        }
+        guard let updated = saved.addingManualEndpoint(url) else {
+            return "地址无法添加到当前电脑。"
+        }
+        do {
+            try saveComputer(updated)
+            routeSwitchError = nil
+            endpoints = updated.availableEndpoints
+            if routeFingerprint == nil {
+                routeFingerprint = updated.routeFingerprint ?? updated.fingerprint
+            }
+        } catch {
+            return "无法保存手动地址。"
+        }
+        Task { await probeRoute(url) }
+        return nil
+    }
+
+    func removeManualEndpoint(_ url: URL) async {
+        guard !pairingInProgress, !switchingRoute, let saved = selectedComputer else { return }
+        guard saved.validManualEndpoints.contains(url) else { return }
+        let wasPreferred = saved.preferredEndpoint == url
+        let updated = saved.removingManualEndpoint(url)
+        do {
+            try saveComputer(updated)
+            routeSwitchError = nil
+            endpoints = updated.availableEndpoints
+            routeProbes.removeValue(forKey: url)
+        } catch {
+            routeSwitchError = "无法移除手动地址。"
+            return
+        }
+        if wasPreferred {
+            await selectRoutePreference(nil)
+        }
+    }
+
     func selectRoutePreference(_ target: URL?) async {
         guard !pairingInProgress, !switchingRoute, var saved = selectedComputer else { return }
-        if let target, !(PairingInvitation.isDirectEndpoint(target) || (PairingInvitation.isTailnetEndpoint(target) && saved.canUseEmbedded)) {
-            routeSwitchError = "目标地址无效或当前配对不允许内嵌线路。"
+        if let target, !((PairingInvitation.isDirectEndpoint(target) && saved.hasFingerprint) || (PairingInvitation.isTailnetEndpoint(target) && saved.canUseEmbedded)) {
+            routeSwitchError = "目标地址无效或当前配对不允许该连接方式。"
             return
         }
         saved.preferredEndpoint = target
@@ -363,6 +445,10 @@ final class RemoteModel: ObservableObject {
             api?.session.invalidateAndCancel()
             api = selection.api
             adopted = true
+            credential = try? DeviceCredential(token: saved.token)
+            allowsEmbedded = saved.canUseEmbedded
+            routeFingerprint = pin
+            endpoints = saved.availableEndpoints
             fingerprint = activePin
             computerAddress = selection.api.endpoint.host
             paired = true
@@ -620,7 +706,7 @@ final class RemoteModel: ObservableObject {
             let targets = saved.connectionTargets
             let selection = try await selectConnection(targets, pin: saved.routeFingerprint ?? saved.fingerprint, probe: restoreProbe(for: targets), token: saved.token)
             guard generation == revision else { selection.api.session.invalidateAndCancel(); return }
-            endpoints = saved.endpoints; routeFingerprint = saved.routeFingerprint
+            endpoints = saved.availableEndpoints; routeFingerprint = saved.routeFingerprint ?? saved.fingerprint
             allowsEmbedded = saved.canUseEmbedded
             fingerprint = selection.api.endpoint.scheme == "https" ? saved.routeFingerprint ?? saved.fingerprint : nil
             api = selection.api
@@ -987,8 +1073,8 @@ final class RemoteModel: ObservableObject {
             api = selection.api
             adopted = true
             credential = try DeviceCredential(token: updated.token)
-            endpoints = updated.endpoints
-            routeFingerprint = updated.routeFingerprint
+            endpoints = updated.availableEndpoints
+            routeFingerprint = updated.routeFingerprint ?? updated.fingerprint
             allowsEmbedded = updated.canUseEmbedded
             fingerprint = updated.fingerprint
             computerAddress = updated.endpoint.host
@@ -1078,18 +1164,31 @@ final class RemoteModel: ObservableObject {
     }
 
     private func refreshConnectionRoutes(_ catalog: RemoteConnectionRoutes?, active: URL, token: String) {
-        guard selectedComputer?.token == token, !testMode,
+        guard let current = selectedComputer, current.token == token, !testMode,
               EmbeddedNetwork.integrationControl == nil || ProcessInfo.processInfo.arguments.contains("--remote-keep-credential"),
-              let catalog,
-              let routes = catalog.updatedEndpoints(active: active, knownPin: routeFingerprint ?? fingerprint, allowsEmbedded: allowsEmbedded),
-              endpoints != routes || routeFingerprint != catalog.fingerprint else { return }
-        let updated = SavedConnection(endpoint: active, token: token,
-                                      fingerprint: active.scheme == "https" ? catalog.fingerprint : nil,
+              let catalog else { return }
+        let activeIsManual = current.validManualEndpoints.contains(active)
+        guard let routes = catalog.updatedEndpoints(
+            active: active,
+            knownPin: routeFingerprint ?? fingerprint,
+            allowsEmbedded: allowsEmbedded,
+            preserveActiveInReported: !activeIsManual
+        ) else { return }
+        let keptManual = current.validManualEndpoints.filter { !routes.contains($0) }
+        let nextManual: [URL]? = keptManual.isEmpty ? nil : keptManual
+        let primaryEndpoint = routes.contains(active) ? active : (routes.first ?? active)
+        guard current.reportedEndpoints != routes || current.routeFingerprint != catalog.fingerprint || current.manualEndpoints != nextManual || current.endpoint != primaryEndpoint else {
+            endpoints = current.availableEndpoints
+            return
+        }
+        let updated = SavedConnection(endpoint: primaryEndpoint, token: token,
+                                      fingerprint: primaryEndpoint.scheme == "https" ? catalog.fingerprint : nil,
                                       endpoints: routes, routeFingerprint: catalog.fingerprint, allowsEmbedded: allowsEmbedded,
-                                      enrollmentState: selectedComputer?.enrollmentState, name: selectedComputer?.name,
-                                      preferredEndpoint: selectedComputer?.preferredEndpoint)
+                                      enrollmentState: current.enrollmentState, name: current.name,
+                                      preferredEndpoint: current.preferredEndpoint,
+                                      manualEndpoints: nextManual)
         do { try saveComputer(updated) } catch { return }
-        endpoints = routes
+        endpoints = updated.availableEndpoints
         routeFingerprint = catalog.fingerprint
     }
 

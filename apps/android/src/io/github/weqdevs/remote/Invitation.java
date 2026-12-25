@@ -84,6 +84,71 @@ final class Invitation {
         catch (Exception ignored) { return false; }
     }
 
+    static String normalizeManualEndpoint(String raw, boolean hasFingerprint, boolean allowsEmbedded) {
+        String text = raw == null ? "" : raw.trim();
+        if (text.isEmpty()) throw new IllegalArgumentException("请输入电脑地址，例如 192.168.1.8:7691");
+        if (text.length() > 256) throw new IllegalArgumentException("地址格式无效，请仅填写协议、IP 和端口");
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isWhitespace(text.charAt(i))) throw new IllegalArgumentException("地址格式无效，请仅填写协议、IP 和端口");
+        }
+        String scheme;
+        String rest;
+        int schemeIdx = text.indexOf("://");
+        if (schemeIdx >= 0) {
+            scheme = text.substring(0, schemeIdx).toLowerCase(java.util.Locale.ROOT);
+            if (!"https".equals(scheme) && !"http".equals(scheme)) {
+                throw new IllegalArgumentException("仅支持 https:// 或 http:// 地址");
+            }
+            rest = text.substring(schemeIdx + 3);
+        } else {
+            scheme = (hasFingerprint || !allowsEmbedded) ? "https" : "http";
+            rest = text;
+        }
+        if (rest.indexOf('?') < 0 && rest.indexOf('#') < 0) {
+            int firstSlash = rest.indexOf('/');
+            if (firstSlash >= 0) {
+                boolean allSlashes = true;
+                for (int i = firstSlash; i < rest.length(); i++) {
+                    if (rest.charAt(i) != '/') { allSlashes = false; break; }
+                }
+                if (allSlashes) rest = rest.substring(0, firstSlash);
+            }
+        }
+        if (rest.indexOf('/') >= 0 || rest.indexOf('?') >= 0 || rest.indexOf('#') >= 0 || rest.indexOf('@') >= 0) {
+            throw new IllegalArgumentException("地址格式无效，请仅填写协议、IP 和端口");
+        }
+        String[] parts = rest.split(":", -1);
+        if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
+            throw new IllegalArgumentException("请填写有效端口（1–65535），例如 192.168.1.8:7691");
+        }
+        int port;
+        try {
+            port = Integer.parseInt(parts[1]);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("请填写有效端口（1–65535），例如 192.168.1.8:7691");
+        }
+        if (port < 1 || port > 65535 || !Integer.toString(port).equals(parts[1])) {
+            throw new IllegalArgumentException("请填写有效端口（1–65535），例如 192.168.1.8:7691");
+        }
+        String normalized = scheme + "://" + parts[0] + ":" + port;
+        if ("https".equals(scheme)) {
+            if (!isDirectEndpoint(normalized)) {
+                throw new IllegalArgumentException("仅支持局域网私有 IPv4 或 Tailscale 地址（100.64.0.0/10）");
+            }
+            if (!hasFingerprint) {
+                throw new IllegalArgumentException("当前配对缺少证书指纹，无法添加 HTTPS 地址，请先更新连接资料");
+            }
+            return normalized;
+        }
+        if (!isTailnetEndpoint(normalized)) {
+            throw new IllegalArgumentException("HTTP 仅支持内嵌 Tailscale 地址（100.64.0.0/10），局域网请使用 https://");
+        }
+        if (!allowsEmbedded) {
+            throw new IllegalArgumentException("当前配对未启用内嵌 Tailscale，请使用 https:// 地址");
+        }
+        return normalized;
+    }
+
     static String routeKind(String address) {
         if (address == null) return "未选择";
         if (address.startsWith("http://")) return "内嵌 Tailscale";

@@ -1,3 +1,7 @@
+import CoreGraphics
+import CoreImage
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import WeQRemote
 
@@ -519,6 +523,152 @@ final class RemoteProtocolTests: XCTestCase {
         XCTAssertEqual(routeProbeErrorMessage(RemoteError.unauthorized), "未授权")
         XCTAssertEqual(routeProbeErrorMessage(URLError(.timedOut)), "超时")
         XCTAssertEqual(routeProbeErrorMessage(URLError(.cannotConnectToHost)), "不可达")
+    }
+
+    func testManualEndpointNormalizationAndSavedConnectionLifecycle() throws {
+        // 默认补齐 https://、大小写归一化、尾部斜杠剥离
+        XCTAssertEqual(
+            PairingInvitation.normalizeManualEndpoint(" 192.168.1.8:7691 ", hasFingerprint: true, allowsEmbedded: true),
+            .success(URL(string: "https://192.168.1.8:7691")!)
+        )
+        XCTAssertEqual(
+            PairingInvitation.normalizeManualEndpoint("HTTPS://100.64.0.10:7692/", hasFingerprint: true, allowsEmbedded: false),
+            .success(URL(string: "https://100.64.0.10:7692")!)
+        )
+        XCTAssertEqual(
+            PairingInvitation.normalizeManualEndpoint("HTTP://100.64.0.10:7691/", hasFingerprint: false, allowsEmbedded: true),
+            .success(URL(string: "http://100.64.0.10:7691")!)
+        )
+        // 无指纹且允许内嵌时省略协议默认 http://
+        XCTAssertEqual(
+            PairingInvitation.normalizeManualEndpoint("100.64.0.10:7691", hasFingerprint: false, allowsEmbedded: true),
+            .success(URL(string: "http://100.64.0.10:7691")!)
+        )
+
+        // 各类非法输入精确报错
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("   ", hasFingerprint: true, allowsEmbedded: true), .failure(.empty))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("ftp://192.168.1.8:7691", hasFingerprint: true, allowsEmbedded: true), .failure(.unsupportedScheme))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("192.168.1.8", hasFingerprint: true, allowsEmbedded: true), .failure(.missingOrInvalidPort))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("192.168.1.8:0", hasFingerprint: true, allowsEmbedded: true), .failure(.missingOrInvalidPort))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("192.168.1.8:70000", hasFingerprint: true, allowsEmbedded: true), .failure(.missingOrInvalidPort))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("https://192.168.1.8:7691/path", hasFingerprint: true, allowsEmbedded: true), .failure(.invalidFormat))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("https://user@192.168.1.8:7691", hasFingerprint: true, allowsEmbedded: true), .failure(.invalidFormat))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("https://8.8.8.8:7691", hasFingerprint: true, allowsEmbedded: true), .failure(.disallowedHost))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("https://127.0.0.1:7691", hasFingerprint: true, allowsEmbedded: true), .failure(.disallowedHost))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("https://192.168.1.8:7691", hasFingerprint: false, allowsEmbedded: true), .failure(.missingFingerprint))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("http://192.168.1.8:7691", hasFingerprint: true, allowsEmbedded: true), .failure(.httpRequiresTailnet))
+        XCTAssertEqual(PairingInvitation.normalizeManualEndpoint("http://100.64.0.10:7691", hasFingerprint: true, allowsEmbedded: false), .failure(.embeddedNotAllowed))
+
+        // SavedConnection 手动地址增删、去重、持久化、上限与更新资料保留策略
+        let pin = String(repeating: "f", count: 64)
+        let token = String(repeating: "a", count: 64)
+        let lan = URL(string: "https://192.168.1.8:7691")!
+        let manualLan = URL(string: "https://10.0.0.9:7691")!
+        let manualEmbedded = URL(string: "http://100.64.0.12:7691")!
+        let base = SavedConnection(endpoint: lan, token: token, fingerprint: pin,
+                                   endpoints: [lan], routeFingerprint: pin, allowsEmbedded: true)
+        XCTAssertNil(base.addingManualEndpoint(lan), "已存在的电脑上报地址不应重复添加")
+        let withManual = try XCTUnwrap(base.addingManualEndpoint(manualLan)?.addingManualEndpoint(manualEmbedded))
+        try withManual.validate()
+        let restored = try JSONDecoder().decode(SavedConnection.self, from: JSONEncoder().encode(withManual))
+        XCTAssertEqual(restored.reportedEndpoints, [lan])
+        XCTAssertEqual(restored.validManualEndpoints, [manualLan, manualEmbedded])
+        XCTAssertEqual(restored.availableEndpoints, [lan, manualLan, manualEmbedded])
+
+        // 固定到手动地址后移除该地址应同时清除 preferredEndpoint
+        var pinnedManual = restored
+        pinnedManual.preferredEndpoint = manualLan
+        try pinnedManual.validate()
+        let afterRemove = pinnedManual.removingManualEndpoint(manualLan)
+        XCTAssertNil(afterRemove.preferredEndpoint)
+        XCTAssertEqual(afterRemove.validManualEndpoints, [manualEmbedded])
+
+        // 更新连接资料：新邀请不含内嵌入口时应裁剪掉手动内嵌地址，保留合法手动 HTTPS 地址
+        let directOnlyInvite = try PairingInvitation("weq-remote://pair?v=4&endpoint=https://192.168.2.8:7691&invitation=\(String(repeating: "c", count: 64))&fingerprint=\(pin)")
+        var beforeUpdate = restored
+        beforeUpdate.preferredEndpoint = manualLan
+        let updated = try beforeUpdate.updatingRoutes(from: directOnlyInvite, selected: URL(string: "https://192.168.2.8:7691")!)
+        XCTAssertEqual(updated.validManualEndpoints, [manualLan])
+        XCTAssertEqual(updated.preferredEndpoint, manualLan)
+
+        // 当活跃入口为手动地址时，电脑上报刷新不应把手动地址吸收进上报目录
+        let computerCatalog = RemoteConnectionRoutes(endpoints: [lan], fingerprint: pin)
+        XCTAssertEqual(
+            computerCatalog.updatedEndpoints(active: manualLan, knownPin: pin, allowsEmbedded: true, preserveActiveInReported: false),
+            [lan]
+        )
+
+        // 手动地址最多 8 条
+        var capped = base
+        for i in 1...8 {
+            capped = try XCTUnwrap(capped.addingManualEndpoint(URL(string: "https://10.0.0.\(i):7691")!))
+        }
+        XCTAssertNil(capped.addingManualEndpoint(URL(string: "https://10.0.0.99:7691")!))
+    }
+
+    func testQRCodeImageDecoderHandlesValidInvalidMultiAndCorruptImages() throws {
+        let pin = String(repeating: "f", count: 64)
+        let secret = String(repeating: "a", count: 64)
+        let validLink = "weq-remote://pair?v=4&endpoint=https%3A%2F%2F192.168.1.8%3A7691&endpoint=http%3A%2F%2F100.64.0.10%3A7691&invitation=\(secret)&fingerprint=\(pin)"
+        let validPNG = try makeQRCodePNG(payloads: [validLink])
+        XCTAssertEqual(QRCodeImageDecoder.decodePairingInvitation(from: validPNG), .success(validLink))
+
+        // 同一张截图同时包含无关二维码和有效 WeQ 配对码时，应挑出有效配对码
+        let multiPNG = try makeQRCodePNG(payloads: ["https://example.com/other", validLink])
+        XCTAssertEqual(QRCodeImageDecoder.decodePairingInvitation(from: multiPNG), .success(validLink))
+
+        // 非 WeQ 二维码
+        let nonWeQPNG = try makeQRCodePNG(payloads: ["https://example.com/hello"])
+        XCTAssertEqual(QRCodeImageDecoder.decodePairingInvitation(from: nonWeQPNG), .failure(.notWeQInvitation))
+
+        // 损坏的 weq-remote:// 二维码保留协议错误
+        let badWeQPNG = try makeQRCodePNG(payloads: ["weq-remote://pair?v=4&endpoint=https%3A%2F%2F8.8.8.8%3A7691&invitation=bad"])
+        if case .failure(.invalidInvitation) = QRCodeImageDecoder.decodePairingInvitation(from: badWeQPNG) {
+        } else {
+            XCTFail("expected invalidInvitation error")
+        }
+
+        // 空白无二维码图片与损坏数据
+        let blankPNG = try makeQRCodePNG(payloads: [])
+        XCTAssertEqual(QRCodeImageDecoder.decodePairingInvitation(from: blankPNG), .failure(.notFound))
+        XCTAssertEqual(QRCodeImageDecoder.decodePairingInvitation(from: Data("not-an-image".utf8)), .failure(.unreadableImage))
+    }
+
+    private func makeQRCodePNG(payloads: [String]) throws -> Data {
+        let context = CIContext()
+        let tile = 320
+        let padding = 40
+        let width = max(1, payloads.count) * tile + (max(1, payloads.count) + 1) * padding
+        let height = tile + padding * 2
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let cgContext = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw RemoteError.response
+        }
+        cgContext.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        cgContext.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        cgContext.interpolationQuality = .none
+        for (index, text) in payloads.enumerated() {
+            guard let filter = CIFilter(name: "CIQRCodeGenerator") else { throw RemoteError.response }
+            filter.setValue(Data(text.utf8), forKey: "inputMessage")
+            filter.setValue("M", forKey: "inputCorrectionLevel")
+            guard let output = filter.outputImage,
+                  let qrCG = context.createCGImage(output, from: output.extent) else {
+                throw RemoteError.response
+            }
+            let x = padding + index * (tile + padding)
+            cgContext.draw(qrCG, in: CGRect(x: x, y: padding, width: tile, height: tile))
+        }
+        guard let finalImage = cgContext.makeImage() else { throw RemoteError.response }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            throw RemoteError.response
+        }
+        CGImageDestinationAddImage(destination, finalImage, nil)
+        guard CGImageDestinationFinalize(destination) else { throw RemoteError.response }
+        return data as Data
     }
 }
 

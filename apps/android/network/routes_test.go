@@ -514,3 +514,63 @@ func TestProbeRoutesReportsLatencyAndErrorsWithoutStartingEmbedded(t *testing.T)
 		t.Fatalf("unexpected idle embedded probe result: %s", embeddedOnly)
 	}
 }
+
+func TestManualEndpointsSurviveRefreshAndExpandLocalCap(t *testing.T) {
+	reported, manual := "https://192.168.1.8:7691", "https://10.0.0.9:7691"
+	pin, token := strings.Repeat("f", 64), strings.Repeat("a", 64)
+	down := map[string]bool{}
+	var mu sync.Mutex
+	routes := &remoteRoutes{endpoints: []string{reported}, pin: pin, clients: make(map[string]*Client), probeToken: token}
+	routes.open = func(_ context.Context, endpoint string) (*Client, error) {
+		return &Client{directEndpoint: endpoint, ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			mu.Lock()
+			offline := down[endpoint]
+			mu.Unlock()
+			if offline {
+				return nil, errors.New("offline")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"product":"WeQ Remote","protocol":1,"scope":"status:read","online":true}`)), Header: make(http.Header)}, nil
+		})}}, nil
+	}
+	defer routes.close()
+	client := &Client{routes: routes}
+	client.SetManualEndpoints(`["`+manual+`","http://100.64.0.10:7691"]`, false)
+	if err := client.ConnectRoutes(); err != nil {
+		t.Fatal(err)
+	}
+	rawCatalog := `{"endpoints":["` + reported + `"],"fingerprint":"` + pin + `"}`
+	if refreshed := client.RefreshRoutes(reported, token, pin, rawCatalog, false); strings.Contains(refreshed, manual) {
+		t.Fatalf("RefreshRoutes should only return computer catalog, got %s", refreshed)
+	}
+	// 电脑上报地址不可达时应回退到保留的手动地址，而不触发未授权的内嵌地址。
+	mu.Lock()
+	down[reported] = true
+	mu.Unlock()
+	if _, err := client.CheckConnection(reported, token, 500, true); err != nil || routes.endpoint != manual {
+		t.Fatalf("failover did not preserve manual endpoint: active=%q err=%v", routes.endpoint, err)
+	}
+
+	// 活跃入口本身是手动地址时，RefreshRoutes 不能把手动地址吸收进电脑上报目录，同时应保留在本地候选集中。
+	if refreshed := client.RefreshRoutes(reported, token, pin, rawCatalog, false); strings.Contains(refreshed, manual) {
+		t.Fatalf("RefreshRoutes absorbed active manual endpoint into reported catalog: %s", refreshed)
+	}
+	if !strings.Contains(client.RefreshRoutes(reported, token, pin, rawCatalog, false), reported) {
+		t.Fatal("RefreshRoutes lost reported endpoint when active route was manual")
+	}
+
+	// 支持 8 条电脑上报 + 手动地址（>8 且 <=16）同时进入本地探测/选路。
+	many := []string{
+		"https://10.0.0.1:7691", "https://10.0.0.2:7691", "https://10.0.0.3:7691",
+		"https://10.0.0.4:7691", "https://10.0.0.5:7691", "https://10.0.0.6:7691",
+		"https://10.0.0.7:7691", "https://10.0.0.8:7691", "https://10.0.0.9:7691",
+	}
+	if !validRoutes(many, pin) {
+		t.Fatal("expected 9 local routes to be accepted")
+	}
+	if !validRoutes([]string{"http://100.64.0.10:7691", "http://100.64.0.11:7691"}, "") {
+		t.Fatal("expected embedded-only routes without fingerprint to be accepted")
+	}
+	if validRoutes([]string{"https://192.168.1.8:7691"}, "") {
+		t.Fatal("https route without fingerprint must be rejected")
+	}
+}

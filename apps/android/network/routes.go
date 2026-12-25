@@ -12,11 +12,17 @@ import (
 	"time"
 )
 
+const (
+	maxProtocolRoutes = 8
+	maxLocalRoutes    = 16
+)
+
 type remoteRoutes struct {
 	mu           sync.Mutex
 	ctx          context.Context
 	cancel       context.CancelFunc
 	endpoints    []string
+	manual       []string
 	entry        string
 	pin          string
 	open         func(context.Context, string) (*Client, error)
@@ -118,12 +124,19 @@ func (c *Client) ConnectRoutes() error {
 }
 
 func validRoutes(endpoints []string, fingerprint string) bool {
-	if len(endpoints) == 0 || len(endpoints) > 8 || !hexCredential(fingerprint) {
+	if len(endpoints) == 0 || len(endpoints) > maxLocalRoutes {
 		return false
 	}
 	seen := make(map[string]bool)
 	for _, endpoint := range endpoints {
-		if seen[endpoint] || !(validEndpoint(endpoint) || validDirectEndpoint(endpoint)) {
+		if seen[endpoint] {
+			return false
+		}
+		if validDirectEndpoint(endpoint) {
+			if !hexCredential(fingerprint) {
+				return false
+			}
+		} else if !validEndpoint(endpoint) {
 			return false
 		}
 		seen[endpoint] = true
@@ -136,10 +149,11 @@ type routeCatalog struct {
 	Pin       string   `json:"fingerprint"`
 }
 
-func updatedRoutes(raw, active, knownPin string, allowsEmbedded bool) (routeCatalog, bool) {
+func updatedRoutes(raw, active, knownPin string, allowsEmbedded, preserveActiveInCatalog bool) (routeCatalog, bool) {
 	var catalog routeCatalog
 	if len(raw) > 4096 || json.Unmarshal([]byte(raw), &catalog) != nil || catalog.Endpoints == nil ||
 		!hexCredential(catalog.Pin) || (knownPin != "" && catalog.Pin != knownPin) ||
+		len(catalog.Endpoints) > maxProtocolRoutes ||
 		(len(catalog.Endpoints) > 0 && !validRoutes(catalog.Endpoints, catalog.Pin)) ||
 		!(validDirectEndpoint(active) || validEndpoint(active)) {
 		return routeCatalog{}, false
@@ -152,14 +166,88 @@ func updatedRoutes(raw, active, knownPin string, allowsEmbedded bool) (routeCata
 			activeListed = activeListed || active == endpoint
 		}
 	}
-	if !activeListed {
-		if len(routes) == 8 {
-			routes = routes[:7]
+	if !activeListed && (preserveActiveInCatalog || len(routes) == 0) {
+		if len(routes) == maxProtocolRoutes {
+			routes = routes[:maxProtocolRoutes-1]
 		}
 		routes = append(routes, active)
 	}
 	catalog.Endpoints = routes
 	return catalog, true
+}
+
+// SetManualEndpoints 记录用户手动添加的合法候选地址，使动态刷新电脑地址快照时不丢弃手动线路。
+func (c *Client) SetManualEndpoints(raw string, allowsEmbedded bool) {
+	if c.routes == nil {
+		return
+	}
+	c.routes.mu.Lock()
+	defer c.routes.mu.Unlock()
+	if c.routes.closed {
+		return
+	}
+	var parsed []string
+	if len(raw) > 0 && len(raw) <= 4096 {
+		_ = json.Unmarshal([]byte(raw), &parsed)
+	}
+	var kept []string
+	seen := make(map[string]bool)
+	for _, ep := range parsed {
+		if seen[ep] {
+			continue
+		}
+		allowed := (validDirectEndpoint(ep) && hexCredential(c.routes.pin)) || (validEndpoint(ep) && allowsEmbedded)
+		if allowed {
+			seen[ep] = true
+			kept = append(kept, ep)
+			if len(kept) == maxProtocolRoutes {
+				break
+			}
+		}
+	}
+	oldManual := c.routes.manual
+	c.routes.manual = kept
+	if !c.routes.pinned {
+		// 先移除不再属于新手动集合的旧手动地址（保留原入口及电脑上报地址），再补齐新增手动地址。
+		keptSet := make(map[string]bool, len(kept))
+		for _, ep := range kept {
+			keptSet[ep] = true
+		}
+		removedSet := make(map[string]bool)
+		for _, ep := range oldManual {
+			if !keptSet[ep] {
+				removedSet[ep] = true
+			}
+		}
+		merged := make([]string, 0, len(c.routes.endpoints)+len(kept))
+		present := make(map[string]bool)
+		for _, ep := range c.routes.endpoints {
+			if removedSet[ep] && ep != c.routes.endpoint {
+				continue
+			}
+			if !present[ep] {
+				present[ep] = true
+				merged = append(merged, ep)
+			}
+		}
+		for _, ep := range kept {
+			if !present[ep] && len(merged) < maxLocalRoutes {
+				present[ep] = true
+				merged = append(merged, ep)
+			}
+		}
+		if len(merged) > 0 {
+			c.routes.endpoints = merged
+		}
+		for address, client := range c.routes.clients {
+			if !slices.Contains(c.routes.endpoints, address) {
+				delete(c.routes.clients, address)
+				if c.routes.ownsClient(address) && client != c.routes.active {
+					client.Close()
+				}
+			}
+		}
+	}
 }
 
 // PinRoute 将当前候选列表锁死为严格固定模式，后续 RefreshRoutes 只更新返回目录而不扩充重试候选。
@@ -188,7 +276,7 @@ func (n *Network) ProbeRoutes(stateDir, rawEndpoints, fingerprint, token string,
 
 func (n *Network) probeRoutes(stateDir, rawEndpoints, fingerprint, token string, timeoutMillis int64, open func(context.Context, string) (*Client, bool, error)) string {
 	var endpoints []string
-	if len(rawEndpoints) > 4096 || json.Unmarshal([]byte(rawEndpoints), &endpoints) != nil || len(endpoints) == 0 || len(endpoints) > 8 || !hexCredential(token) {
+	if len(rawEndpoints) > 4096 || json.Unmarshal([]byte(rawEndpoints), &endpoints) != nil || len(endpoints) == 0 || len(endpoints) > maxLocalRoutes+1 || !hexCredential(token) {
 		return "[]"
 	}
 	if timeoutMillis <= 0 {
@@ -351,6 +439,7 @@ func probeErrorMessage(ctx context.Context, err error) string {
 
 // RefreshRoutes 应用已通过鉴权的状态响应。调用方的原始入口保持有效，供网页网关与状态请求使用。
 func (c *Client) RefreshRoutes(endpoint, token, pin, raw string, allowsEmbedded bool) string {
+	preserveActiveInCatalog := true
 	if r := c.routes; r != nil {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -358,18 +447,30 @@ func (c *Client) RefreshRoutes(endpoint, token, pin, raw string, allowsEmbedded 
 			return ""
 		}
 		endpoint, pin = r.endpoint, r.pin
+		if slices.Contains(r.manual, endpoint) {
+			preserveActiveInCatalog = false
+		}
 		if hexCredential(token) {
 			r.probeToken = token
 		}
 	}
-	catalog, ok := updatedRoutes(raw, endpoint, pin, allowsEmbedded)
+	catalog, ok := updatedRoutes(raw, endpoint, pin, allowsEmbedded, preserveActiveInCatalog)
 	if !ok {
 		return ""
 	}
 	if r := c.routes; r != nil {
 		r.pin = catalog.Pin
 		if !r.pinned {
-			r.endpoints = catalog.Endpoints
+			merged := append([]string(nil), catalog.Endpoints...)
+			for _, ep := range r.manual {
+				if !slices.Contains(merged, ep) && (allowsEmbedded || !validEndpoint(ep)) && len(merged) < maxLocalRoutes {
+					merged = append(merged, ep)
+				}
+			}
+			if !slices.Contains(merged, endpoint) && len(merged) < maxLocalRoutes {
+				merged = append(merged, endpoint)
+			}
+			r.endpoints = merged
 			for address, client := range r.clients {
 				if !slices.Contains(r.endpoints, address) {
 					delete(r.clients, address)

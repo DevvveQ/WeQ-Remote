@@ -66,8 +66,60 @@ public final class InvitationTest {
         require("局域网".equals(Invitation.routeKind("https://172.16.0.2:7692")), "172.16 LAN label");
         require("系统 Tailscale".equals(Invitation.routeKind("https://100.64.0.1:7692")), "system tailscale label");
         require("内嵌 Tailscale".equals(Invitation.routeKind("http://100.64.0.1:7691")), "embedded tailscale label");
-        System.out.println("Invitation tests passed: parsing, destination, duplicates, random credential, SHA-256, real QR decode");
+
+        // 手动添加地址归一化与校验
+        require("https://192.168.1.8:7691".equals(Invitation.normalizeManualEndpoint(" 192.168.1.8:7691 ", true, true)), "manual LAN default https");
+        require("https://100.64.0.10:7692".equals(Invitation.normalizeManualEndpoint("HTTPS://100.64.0.10:7692/", true, false)), "manual system tailscale trailing slash");
+        require("http://100.64.0.10:7691".equals(Invitation.normalizeManualEndpoint("HTTP://100.64.0.10:7691/", false, true)), "manual embedded http");
+        require("http://100.64.0.10:7691".equals(Invitation.normalizeManualEndpoint("100.64.0.10:7691", false, true)), "manual embedded default http when no fingerprint");
+        rejectManual("   ", true, true);
+        rejectManual("ftp://192.168.1.8:7691", true, true);
+        rejectManual("192.168.1.8", true, true);
+        rejectManual("192.168.1.8:0", true, true);
+        rejectManual("192.168.1.8:70000", true, true);
+        rejectManual("https://192.168.1.8:7691/path", true, true);
+        rejectManual("https://user@192.168.1.8:7691", true, true);
+        rejectManual("https://8.8.8.8:7691", true, true);
+        rejectManual("https://127.0.0.1:7691", true, true);
+        rejectManual("https://192.168.1.8:7691", false, true);
+        rejectManual("http://192.168.1.8:7691", true, true);
+        rejectManual("http://100.64.0.10:7691", true, false);
+
+        // 相册二维码解码（单码、反色深底、多码择优、非 WeQ 码、空白图）
+        QrCodeDecoder.DecodeResult decodedSingle = QrCodeDecoder.decodePixels(pixels, 300, 300);
+        require(decodedSingle.ok() && payload.equals(decodedSingle.invitation), "album QR single decode");
+
+        int[] inverted = new int[pixels.length];
+        for (int i = 0; i < pixels.length; i++) inverted[i] = pixels[i] == 0xff000000 ? 0xffffffff : 0xff000000;
+        QrCodeDecoder.DecodeResult decodedInverted = QrCodeDecoder.decodePixels(inverted, 300, 300);
+        require(decodedInverted.ok() && payload.equals(decodedInverted.invitation), "album QR inverted decode");
+
+        com.google.zxing.common.BitMatrix otherQr = new com.google.zxing.qrcode.QRCodeWriter().encode("https://example.com/other", com.google.zxing.BarcodeFormat.QR_CODE, 300, 300);
+        int multiWidth = 680, multiHeight = 360;
+        int[] multiPixels = new int[multiWidth * multiHeight];
+        java.util.Arrays.fill(multiPixels, 0xffffffff);
+        for (int y = 0; y < 300; y++) {
+            for (int x = 0; x < 300; x++) {
+                multiPixels[(y + 30) * multiWidth + (x + 20)] = otherQr.get(x, y) ? 0xff000000 : 0xffffffff;
+                multiPixels[(y + 30) * multiWidth + (x + 360)] = qr.get(x, y) ? 0xff000000 : 0xffffffff;
+            }
+        }
+        QrCodeDecoder.DecodeResult decodedMulti = QrCodeDecoder.decodePixels(multiPixels, multiWidth, multiHeight);
+        require(decodedMulti.ok() && payload.equals(decodedMulti.invitation), "album QR multi-code picks WeQ invitation");
+
+        int[] nonWeqPixels = new int[90000];
+        for (int y = 0; y < 300; y++) for (int x = 0; x < 300; x++) nonWeqPixels[y * 300 + x] = otherQr.get(x, y) ? 0xff000000 : 0xffffffff;
+        QrCodeDecoder.DecodeResult nonWeqResult = QrCodeDecoder.decodePixels(nonWeqPixels, 300, 300);
+        require(!nonWeqResult.ok() && nonWeqResult.error.contains("不是有效的 WeQ Remote 配对码"), "album QR rejects non-WeQ code");
+
+        int[] blank = new int[100 * 100];
+        java.util.Arrays.fill(blank, 0xffffffff);
+        QrCodeDecoder.DecodeResult blankResult = QrCodeDecoder.decodePixels(blank, 100, 100);
+        require(!blankResult.ok() && blankResult.error.contains("未在图片中识别到二维码"), "album QR reports missing code");
+
+        System.out.println("Invitation tests passed: parsing, destination, duplicates, random credential, SHA-256, real QR decode, manual endpoints, album QR decoder");
     }
     private static void reject(String link) throws Exception { try { Invitation.parse(link); } catch (Exception expected) { return; } throw new AssertionError("unsafe invitation accepted"); }
+    private static void rejectManual(String raw, boolean hasPin, boolean allowsEmbedded) { try { Invitation.normalizeManualEndpoint(raw, hasPin, allowsEmbedded); } catch (IllegalArgumentException expected) { return; } throw new AssertionError("unsafe manual endpoint accepted: " + raw); }
     private static void require(boolean condition, String message) { if (!condition) throw new AssertionError(message); }
 }

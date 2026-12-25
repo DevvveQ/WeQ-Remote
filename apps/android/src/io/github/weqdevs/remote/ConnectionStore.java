@@ -20,6 +20,7 @@ import org.json.JSONObject;
 // 凭据只以 Keystore 密钥加密后落盘，禁止备份；不保存二维码和 Auth Key。
 final class ConnectionStore {
     private static final String ALIAS = "weq-remote-computer";
+    static final int MAX_MANUAL_ENDPOINTS = 8;
     private static SecretKey key() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore"); store.load(null);
         if (store.containsAlias(ALIAS)) return (SecretKey)store.getKey(ALIAS, null);
@@ -29,15 +30,24 @@ final class ConnectionStore {
         return generator.generateKey();
     }
     static JSONObject computer(String endpoint, String token, String fingerprint, String routes, boolean allowsEmbedded, String enrollment) throws Exception {
-        return computer(endpoint, token, fingerprint, routes, allowsEmbedded, enrollment, null);
+        return computer(endpoint, token, fingerprint, routes, allowsEmbedded, enrollment, null, null);
     }
 
     static JSONObject computer(String endpoint, String token, String fingerprint, String routes, boolean allowsEmbedded, String enrollment, String preferredEndpoint) throws Exception {
+        return computer(endpoint, token, fingerprint, routes, allowsEmbedded, enrollment, preferredEndpoint, null);
+    }
+
+    static JSONObject computer(String endpoint, String token, String fingerprint, String routes, boolean allowsEmbedded, String enrollment, String preferredEndpoint, List<String> manualEndpoints) throws Exception {
         JSONObject data = new JSONObject().put("endpoint", endpoint).put("token", token).put("fingerprint", fingerprint)
             .put("allowsEmbedded", allowsEmbedded).put("enrollment", validEnrollment(enrollment));
         if (routes != null) data.put("endpoints", new JSONArray(routes));
         if (preferredEndpoint != null && !preferredEndpoint.isEmpty()) data.put("preferredEndpoint", preferredEndpoint);
+        if (manualEndpoints != null && !manualEndpoints.isEmpty()) data.put("manualEndpoints", new JSONArray(manualEndpoints));
         return data;
+    }
+
+    static boolean hasFingerprint(JSONObject computer) {
+        return computer != null && !computer.optString("fingerprint", "").isEmpty();
     }
 
     static boolean allowsEmbedded(JSONObject computer) {
@@ -57,12 +67,12 @@ final class ConnectionStore {
         if (computer == null) return null;
         String value = computer.optString("preferredEndpoint", "");
         if (value.isEmpty()) return null;
-        if (Invitation.isDirectEndpoint(value)) return value;
+        if (Invitation.isDirectEndpoint(value) && hasFingerprint(computer)) return value;
         if (Invitation.isTailnetEndpoint(value) && allowsEmbedded(computer)) return value;
         return null;
     }
 
-    static List<String> availableEndpoints(JSONObject computer) {
+    static List<String> reportedEndpoints(JSONObject computer) {
         ArrayList<String> list = new ArrayList<>();
         if (computer == null) return list;
         boolean embedded = allowsEmbedded(computer);
@@ -78,6 +88,70 @@ final class ConnectionStore {
             if (!primary.isEmpty() && (embedded || !primary.startsWith("http://"))) list.add(primary);
         }
         return list;
+    }
+
+    static List<String> manualEndpoints(JSONObject computer) {
+        ArrayList<String> list = new ArrayList<>();
+        if (computer == null) return list;
+        boolean fingerprint = hasFingerprint(computer);
+        boolean embedded = allowsEmbedded(computer);
+        List<String> reported = reportedEndpoints(computer);
+        JSONArray manual = computer.optJSONArray("manualEndpoints");
+        if (manual == null) return list;
+        for (int i = 0; i < manual.length(); i++) {
+            String item = manual.optString(i, "");
+            if (item.isEmpty() || reported.contains(item) || list.contains(item)) continue;
+            boolean allowed = (Invitation.isDirectEndpoint(item) && fingerprint) || (Invitation.isTailnetEndpoint(item) && embedded);
+            if (!allowed) continue;
+            list.add(item);
+            if (list.size() == MAX_MANUAL_ENDPOINTS) break;
+        }
+        return list;
+    }
+
+    static List<String> availableEndpoints(JSONObject computer) {
+        ArrayList<String> list = new ArrayList<>(reportedEndpoints(computer));
+        for (String manual : manualEndpoints(computer)) {
+            if (!list.contains(manual)) list.add(manual);
+        }
+        return list;
+    }
+
+    static List<String> keepValidManualEndpoints(JSONObject previous, List<String> nextReported, boolean nextHasFingerprint, boolean nextAllowsEmbedded) {
+        ArrayList<String> kept = new ArrayList<>();
+        if (previous == null) return kept;
+        JSONArray manual = previous.optJSONArray("manualEndpoints");
+        if (manual == null) return kept;
+        for (int i = 0; i < manual.length(); i++) {
+            String item = manual.optString(i, "");
+            if (item.isEmpty() || kept.contains(item)) continue;
+            if (nextReported != null && nextReported.contains(item)) continue;
+            boolean allowed = (Invitation.isDirectEndpoint(item) && nextHasFingerprint) || (Invitation.isTailnetEndpoint(item) && nextAllowsEmbedded);
+            if (!allowed) continue;
+            kept.add(item);
+            if (kept.size() == MAX_MANUAL_ENDPOINTS) break;
+        }
+        return kept;
+    }
+
+    static JSONObject addManualEndpoint(JSONObject computer, String endpoint) throws Exception {
+        JSONObject updated = new JSONObject(computer.toString());
+        List<String> existing = new ArrayList<>(manualEndpoints(updated));
+        if (!existing.contains(endpoint)) existing.add(endpoint);
+        updated.put("manualEndpoints", new JSONArray(existing));
+        return updated;
+    }
+
+    static JSONObject removeManualEndpoint(JSONObject computer, String endpoint) throws Exception {
+        JSONObject updated = new JSONObject(computer.toString());
+        List<String> remaining = new ArrayList<>(manualEndpoints(updated));
+        remaining.remove(endpoint);
+        if (remaining.isEmpty()) updated.remove("manualEndpoints");
+        else updated.put("manualEndpoints", new JSONArray(remaining));
+        if (endpoint.equals(updated.optString("preferredEndpoint", ""))) {
+            updated.remove("preferredEndpoint");
+        }
+        return updated;
     }
 
     static String validEnrollment(String name) { return name != null && name.matches("enrolled-[a-f0-9]{64}") ? name : null; }
