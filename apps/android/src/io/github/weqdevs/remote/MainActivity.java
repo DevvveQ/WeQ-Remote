@@ -2232,6 +2232,7 @@ public final class MainActivity extends Activity {
                 localCacheSettings = new LocalCacheSettings(this, page, origin, localSecret);
                 android.webkit.WebSettings settings = webView.getSettings();
                 settings.setJavaScriptEnabled(true); settings.setDomStorageEnabled(true);
+                settings.setTextZoom(100);
                 settings.setUserAgentString(settings.getUserAgentString() + " WeQRemote");
                 settings.setAllowFileAccess(false); settings.setAllowContentAccess(false);
                 settings.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW);
