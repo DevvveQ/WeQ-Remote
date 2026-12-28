@@ -43,6 +43,7 @@ private final class RemoteShellHandler: NSObject, WKScriptMessageHandler {
             owner.receiveMenuReady(revision: revision, ready: ready)
         }
         else if let value = message.body as? [String: String], let mode = value["dataSaverMode"], ["auto", "always", "never"].contains(mode) { owner.onNetworkPreference?(mode) }
+        else if let value = message.body as? [String: String], let mode = value["themeMode"], mode == "light" || mode == "dark" { owner.onThemeMode?(mode) }
     }
 }
 
@@ -491,6 +492,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     var onMenu: (() -> Void)?
     var onReloadRelease: (() -> Void)?
     var onMenuReady: ((Bool) -> Void)?
+    var onThemeMode: ((String) -> Void)?
     var onConnectionFailure: (() -> Void)?
 
     func updateConnectionHealth(warning: ConnectionHealth.Warning?, recovery: Int, foreground: Int) {
@@ -552,6 +554,9 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         configuration.applicationNameForUserAgent = "WeQRemote"
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         view = RemoteWebView(frame: .zero, configuration: configuration)
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.scrollView.backgroundColor = .clear
         super.init()
         configuration.userContentController.addUserScript(WKUserScript(
             source: networkCost.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -649,6 +654,9 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard !closed else { return }
+        if windowLayout.width > 0 && windowLayout.height > 0 {
+            publishWindowLayout()
+        }
         if let source = Self.menuObserver, let url = webView.url, RemoteWebPolicy.sameOrigin(url, endpoint: endpoint) {
             webView.evaluateJavaScript("\(source)\n(function(ready){window.webkit.messageHandlers.weqShell.postMessage({menuRevision:\(navigationGeneration),menuReady:ready});});", completionHandler: nil)
         }
@@ -1039,6 +1047,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         onMenu = nil
         onReloadRelease = nil
         onMenuReady = nil
+        onThemeMode = nil
         onConnectionFailure = nil
         view.loadHTMLString("", baseURL: nil)
     }

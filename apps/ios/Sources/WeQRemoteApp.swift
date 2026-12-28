@@ -100,6 +100,19 @@ struct RemoteView: View {
 
     private var showsNativeMenu: Bool { hasWebRecovery && !(showsWebPage && model.webMenuReady) }
 
+    private var effectiveDark: Bool {
+        if model.webSession != nil, let mode = model.webThemeMode {
+            return mode == "dark"
+        }
+        return colorScheme == .dark
+    }
+
+    private var webBackdrop: Color {
+        effectiveDark
+            ? Color(red: 18.0 / 255.0, green: 20.0 / 255.0, blue: 22.0 / 255.0)
+            : Color(red: 245.0 / 255.0, green: 247.0 / 255.0, blue: 247.0 / 255.0)
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -111,10 +124,14 @@ struct RemoteView: View {
                         .allowsHitTesting(showsWebPage)
                         .accessibilityHidden(!showsWebPage)
                 }
-                if !model.webReady && !model.openingCachedWeb { connectionPage }
+                if !model.webReady && !model.openingCachedWeb {
+                    connectionPage
+                        .transition(.opacity)
+                }
                 if showsNativeMenu { startupMenu }
             }
-            .background((colorScheme == .dark ? Color(red: 0.07, green: 0.08, blue: 0.09) : Color(red: 0.96, green: 0.97, blue: 0.97)).ignoresSafeArea())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsWebPage)
+            .background(webBackdrop.ignoresSafeArea())
             .toolbar(model.webReady || model.openingCachedWeb ? .hidden : .automatic, for: .navigationBar)
         }
         .tint(accent)

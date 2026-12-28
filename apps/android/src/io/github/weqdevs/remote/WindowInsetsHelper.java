@@ -11,6 +11,7 @@ final class WindowInsetsHelper {
 
     interface KeyboardBridge {
         boolean isManaged();
+        default int managedEpoch() { return 0; }
         void onKeyboard(String phase, double heightCss, double targetCss, double safeBottomCss);
     }
 
@@ -44,6 +45,9 @@ final class WindowInsetsHelper {
     private static final class Api30WebKeyboard {
         static void attach(View shell, boolean applyBaseInsets, KeyboardBridge bridge) {
             final int[] state = new int[3]; // [0]: animating(0/1), [1]: lastImeBottom, [2]: targetImeBottom
+            final double[] lastSettle = new double[]{ Double.NaN, Double.NaN }; // [0]: imeCss, [1]: safeBottomCss
+            final int[] lastEpoch = new int[]{ -1 };
+            final boolean[] hasSentSettle = new boolean[]{ false };
             final Rect basePadding = new Rect();
             final float density = Math.max(0.1f, shell.getResources().getDisplayMetrics().density);
 
@@ -52,6 +56,7 @@ final class WindowInsetsHelper {
                 android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 basePadding.set(base.left, base.top, base.right, base.bottom);
                 boolean managed = bridge.isManaged();
+                int epoch = bridge.managedEpoch();
                 double safeBottomCss = applyBaseInsets ? 0 : (base.bottom / density);
 
                 if (applyBaseInsets) {
@@ -64,11 +69,23 @@ final class WindowInsetsHelper {
                 // Android 11+ 在 onPrepare 之后、onStart 之前先以目标 insets 调用这里，
                 // 因此动画准备期间也要同步更新目标高度 state[2]，但不覆盖当前进度 state[1]。
                 state[2] = ime.bottom;
+                if (!managed) {
+                    hasSentSettle[0] = false;
+                }
                 if (state[0] == 0) {
                     state[1] = ime.bottom;
                     if (managed) {
                         double imeCss = ime.bottom / density;
-                        bridge.onKeyboard("settle", imeCss, imeCss, safeBottomCss);
+                        if (!hasSentSettle[0]
+                            || lastEpoch[0] != epoch
+                            || Math.abs(imeCss - lastSettle[0]) >= 0.5
+                            || Math.abs(safeBottomCss - lastSettle[1]) >= 0.5) {
+                            lastSettle[0] = imeCss;
+                            lastSettle[1] = safeBottomCss;
+                            lastEpoch[0] = epoch;
+                            hasSentSettle[0] = true;
+                            bridge.onKeyboard("settle", imeCss, imeCss, safeBottomCss);
+                        }
                     }
                 }
                 if (managed || applyBaseInsets) return consumeIme(insets);
@@ -149,9 +166,17 @@ final class WindowInsetsHelper {
                         if (managed) {
                             if (applyBaseInsets) shell.setPadding(basePadding.left, basePadding.top, basePadding.right, basePadding.bottom);
                             double safeBottomCss = applyBaseInsets ? 0 : (bottomInset / density);
-                            bridge.onKeyboard("end", finalIme / density, finalIme / density, safeBottomCss);
-                        } else if (applyBaseInsets) {
-                            shell.setPadding(basePadding.left, basePadding.top, basePadding.right, Math.max(basePadding.bottom, finalIme));
+                            double finalImeCss = finalIme / density;
+                            lastSettle[0] = finalImeCss;
+                            lastSettle[1] = safeBottomCss;
+                            lastEpoch[0] = bridge.managedEpoch();
+                            hasSentSettle[0] = true;
+                            bridge.onKeyboard("end", finalImeCss, finalImeCss, safeBottomCss);
+                        } else {
+                            hasSentSettle[0] = false;
+                            if (applyBaseInsets) {
+                                shell.setPadding(basePadding.left, basePadding.top, basePadding.right, Math.max(basePadding.bottom, finalIme));
+                            }
                         }
                     }
                 }

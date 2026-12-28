@@ -99,7 +99,14 @@ public final class MainActivity extends Activity {
     private android.widget.FrameLayout surface;
     private View webShell, webViewNotice, setupMenu, fallbackMenu;
     private boolean webMenuReady, insetWebView, webKeyboardManaged, webViewNoticeDismissed;
+    private int webKeyboardEpoch;
+    private boolean fallbackMenuDelayed;
+    private final Runnable revealFallbackMenu = () -> {
+        fallbackMenuDelayed = false;
+        if (fallbackMenu != null) renderConnectionMenu();
+    };
     private boolean setupProgressFramePending;
+    private String cachedBootstrapScript;
     android.webkit.WebView webView;
     private WebFeatures webFeatures;
     private LocalCacheSettings localCacheSettings;
@@ -147,6 +154,7 @@ public final class MainActivity extends Activity {
     private boolean syncComputerThemeAccent;
     private String localThemeAccent, computerThemeAccent;
     private volatile String webThemeAccent = "";
+    private String webThemeMode;
     private Runnable repaintHomeTheme, repaintThemeSettings;
     private boolean webLoaded;
     private boolean reloadingWebRelease;
@@ -382,6 +390,7 @@ public final class MainActivity extends Activity {
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         // 旋转只重排当前界面，保留 WebView、原生选择器回调和在途下载。
+        if (webThemeMode == null) applyWebThemeAppearance();
         getWindow().getDecorView().requestApplyInsets();
         if (webView != null) webView.requestApplyInsets();
         if (setupView != null) setupView.requestApplyInsets();
@@ -793,6 +802,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showSetup() {
+        setupView.animate().cancel();
+        setupView.setAlpha(1f);
         if (setupView.getParent() == null)
             surface.addView(setupView, webShell == null ? 0 : 1, new android.widget.FrameLayout.LayoutParams(-1, -1));
     }
@@ -800,7 +811,7 @@ public final class MainActivity extends Activity {
     private boolean hasWebRecovery() { return webGateway != null || hasWebFailure(); }
 
     private void renderConnectionMenu() {
-        boolean fallback = hasWebRecovery() && !(webLoaded && webMenuReady);
+        boolean fallback = hasWebRecovery() && !(webLoaded && webMenuReady) && !fallbackMenuDelayed;
         fallbackMenu.setVisibility(fallback ? View.VISIBLE : View.GONE);
         setupMenu.setVisibility(fallback ? View.INVISIBLE : View.VISIBLE);
     }
@@ -2206,6 +2217,7 @@ public final class MainActivity extends Activity {
             if (saved == null) throw new Exception("missing computer");
             String localSecret = Invitation.credential();
             webGateway = Androidnet.newWebGateway(saved.getString("token"), localSecret);
+            webGateway.setBootstrapScript(webBootstrapScript());
             if (!webGateway.hasRelease()) throw new Exception("missing cache");
             showWeb(webGateway.origin(), localSecret, generation, false, "/");
         } catch (Exception e) {
@@ -2470,11 +2482,13 @@ public final class MainActivity extends Activity {
     private void openWeb(String webRelease, String startupPath) {
         final Client client = node; final int revision = generation;
         final String address = endpoint, credential = token, localSecret = Invitation.credential();
+        final String bootstrap = webBootstrapScript();
         busy = true; webLoadingStage = "正在准备网页连接"; render();
         worker.execute(() -> {
             WebGateway candidate = null;
             try {
                 candidate = Androidnet.newWebGateway(credential, localSecret);
+                candidate.setBootstrapScript(bootstrap);
                 client.attachStartupWeb(candidate, address, webRelease);
                 final WebGateway gateway = candidate;
                 main.post(() -> {
@@ -2490,11 +2504,21 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private String webBootstrapScript() {
+        if (cachedBootstrapScript == null) cachedBootstrapScript = WebFeatures.bootstrapScript(this);
+        return cachedBootstrapScript;
+    }
+
     private void showWeb(String origin, String localSecret, int revision, boolean showProgress, String startupPath) {
+        main.removeCallbacks(revealFallbackMenu);
+        fallbackMenuDelayed = false;
+        webThemeMode = null;
         webLoaded = false;
         webMenuReady = false;
         webKeyboardManaged = false;
+        webKeyboardEpoch++;
         webStartupProblem = null;
+        applyWebThemeAppearance();
         renderConnectionMenu();
         startWebStartupTimeout();
         android.webkit.CookieManager cookies = android.webkit.CookieManager.getInstance();
@@ -2505,6 +2529,7 @@ public final class MainActivity extends Activity {
                 if (!accepted) { finishWebFailure(FailureKind.WEB_LOAD, webRecovery()); return; }
                 disposeWebPage(false);
                 webView = new android.webkit.WebView(this);
+                webView.setBackgroundColor(webBackgroundColor());
                 final android.webkit.WebView page = webView;
                 localCacheSettings = new LocalCacheSettings(this, page, origin, localSecret);
                 android.webkit.WebSettings settings = webView.getSettings();
@@ -2520,12 +2545,27 @@ public final class MainActivity extends Activity {
                     private boolean allowed(Uri url) { return url != null && "http".equals(url.getScheme()) && "127.0.0.1".equals(url.getHost()) && url.getPort() == originPort; }
                     @Override public void onPageStarted(android.webkit.WebView view, String url, android.graphics.Bitmap icon) {
                         if (webView != page) return;
+                        boolean wasLoaded = webLoaded;
+                        boolean keepDelay = (webLoaded && webMenuReady) || fallbackMenuDelayed;
                         webStartupRevision++;
                         foregroundPending = false;
                         foregroundRevision = 0;
                         webLoaded = false;
                         webMenuReady = false;
-        webKeyboardManaged = false;
+                        webKeyboardManaged = false;
+                        webKeyboardEpoch++;
+                        if (wasLoaded && setupView.getParent() != null) {
+                            setupView.animate().cancel();
+                            surface.removeView(setupView);
+                            setupView.setAlpha(1f);
+                        }
+                        main.removeCallbacks(revealFallbackMenu);
+                        if (keepDelay) {
+                            fallbackMenuDelayed = true;
+                            main.postDelayed(revealFallbackMenu, 150);
+                        } else {
+                            fallbackMenuDelayed = false;
+                        }
                         webStartupProblem = null;
                         webDownload = null; webDevelopmentProgress = null;
                         webLoadingStage = WebDownloadProgress.LOADING_MESSAGE;
@@ -2573,9 +2613,14 @@ public final class MainActivity extends Activity {
                 shell.addView(webView, new LinearLayout.LayoutParams(-1, 0, 1f));
                 applyWebInsets(shell);
                 webShell = shell;
+                maybeShowWebViewNotice();
                 surface.addView(shell, 0, new android.widget.FrameLayout.LayoutParams(-1, -1));
                 if (showProgress) showSetup();
-                else surface.removeView(setupView);
+                else {
+                    setupView.animate().cancel();
+                    surface.removeView(setupView);
+                    setupView.setAlpha(1f);
+                }
                 render();
                 webStartupURL = origin + startupPath;
                 webView.loadUrl(webStartupURL);
@@ -2589,7 +2634,15 @@ public final class MainActivity extends Activity {
     }
 
     void receiveWebMenuReady(android.webkit.WebView page, int revision, boolean ready) {
-        if (webView != page || webStartupRevision != revision || webMenuReady == ready) return;
+        if (webView != page || webStartupRevision != revision) return;
+        if (ready && webLoaded) {
+            main.removeCallbacks(revealFallbackMenu);
+            fallbackMenuDelayed = false;
+        }
+        if (webMenuReady == ready) {
+            renderConnectionMenu();
+            return;
+        }
         webMenuReady = ready;
         renderConnectionMenu();
     }
@@ -2661,8 +2714,25 @@ public final class MainActivity extends Activity {
         scheduleConnectionWarning();
         main.removeCallbacks(reconnectPoll);
         if (visible && !reconnectPaused) main.postDelayed(reconnectPoll, 15000);
-        surface.removeView(setupView);
-        maybeShowWebViewNotice();
+        if (webMenuReady) {
+            main.removeCallbacks(revealFallbackMenu);
+            fallbackMenuDelayed = false;
+        }
+        applyWebThemeAppearance();
+        if (setupView.getParent() != null) {
+            setupView.animate().cancel();
+            if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                setupView.animate().alpha(0f).setDuration(150).withEndAction(() -> {
+                    if (webLoaded && setupView.getParent() != null) {
+                        surface.removeView(setupView);
+                        setupView.setAlpha(1f);
+                    }
+                }).start();
+            } else {
+                surface.removeView(setupView);
+                setupView.setAlpha(1f);
+            }
+        }
         render();
     }
     private void maybeShowWebViewNotice() {
@@ -2745,18 +2815,49 @@ public final class MainActivity extends Activity {
     private void finishWebFailure(FailureKind kind, String detail) {
         main.removeCallbacks(reconnectPoll);
         main.removeCallbacks(webStartupTimeout);
+        main.removeCallbacks(revealFallbackMenu);
+        fallbackMenuDelayed = false;
+        webThemeMode = null;
         busy = false; restoring = false; webLoaded = false; webMenuReady = false;
         failure = new HomeFailure(kind, detail);
         if (webView == null) {
             reconnectPaused = true;
             enabled = false;
             closeWeb();
-        } else { updateCachedWebAvailability(); showSetup(); }
+        } else { applyWebThemeAppearance(); updateCachedWebAvailability(); showSetup(); }
         render();
     }
+    private boolean isWebDark() {
+        boolean webVisible = webLoaded || (setupView != null && setupView.getParent() == null);
+        if (webVisible) {
+            if ("dark".equals(webThemeMode)) return true;
+            if ("light".equals(webThemeMode)) return false;
+        }
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
     private int webBackgroundColor() {
-        boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
-        return dark ? Color.rgb(18, 20, 22) : Color.rgb(245, 247, 247);
+        return isWebDark() ? Color.rgb(18, 20, 22) : Color.rgb(245, 247, 247);
+    }
+    void receiveWebThemeMode(android.webkit.WebView page, String mode) {
+        if (webView != page || mode == null || mode.equals(webThemeMode)) return;
+        webThemeMode = mode;
+        applyWebThemeAppearance();
+    }
+    private void applyWebThemeAppearance() {
+        boolean dark = isWebDark();
+        int bg = webBackgroundColor();
+        if (surface != null) surface.setBackgroundColor(bg);
+        if (webShell != null) webShell.setBackgroundColor(bg);
+        if (webView != null) webView.setBackgroundColor(bg);
+        if (fallbackMenu instanceof android.widget.ImageButton)
+            ((android.widget.ImageButton) fallbackMenu).setColorFilter(dark ? Color.WHITE : Color.BLACK);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController controller = getWindow().getDecorView().getWindowInsetsController();
+            if (controller != null) {
+                int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(dark ? 0 : mask, mask);
+            }
+        }
     }
     private String webViewVersion() {
         try {
@@ -2771,11 +2872,13 @@ public final class MainActivity extends Activity {
     void receiveWebKeyboardManaged(android.webkit.WebView page, boolean managed) {
         if (webView != page) return;
         webKeyboardManaged = managed;
+        if (managed) webKeyboardEpoch++;
         if (webShell != null) webShell.requestApplyInsets();
     }
     private void applyWebInsets(LinearLayout shell) {
         WindowInsetsHelper.attachWebKeyboard(shell, insetWebView, new WindowInsetsHelper.KeyboardBridge() {
             @Override public boolean isManaged() { return webKeyboardManaged; }
+            @Override public int managedEpoch() { return webKeyboardEpoch; }
             @Override public void onKeyboard(String phase, double heightCss, double targetCss, double safeBottomCss) {
                 if (webFeatures != null) webFeatures.updateKeyboard(phase, heightCss, targetCss, safeBottomCss);
             }
@@ -2784,6 +2887,9 @@ public final class MainActivity extends Activity {
     private void closeWeb() {
         main.removeCallbacks(healthDeadline);
         main.removeCallbacks(webStartupTimeout);
+        main.removeCallbacks(revealFallbackMenu);
+        fallbackMenuDelayed = false;
+        webThemeMode = null;
         webLoaded = false;
         foregroundPending = false;
         foregroundRevision = 0;
@@ -2798,6 +2904,7 @@ public final class MainActivity extends Activity {
         WebGateway gateway = webGateway;
         webGateway = null;
         if (gateway != null) gateway.close();
+        applyWebThemeAppearance();
         updateCachedWebAvailability();
         showSetup();
         render();

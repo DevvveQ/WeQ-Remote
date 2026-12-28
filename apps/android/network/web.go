@@ -39,6 +39,11 @@ func (g *WebGateway) EnsureListening() bool {
 func (g *WebGateway) StoreImage(id, media string, body []byte) bool {
 	return g.gateway.StoreImage(id, media, body)
 }
+func (g *WebGateway) SetBootstrapScript(script string) {
+	if g != nil && g.gateway != nil {
+		g.gateway.SetBootstrapScript(script)
+	}
+}
 
 func (c *Client) AttachWeb(g *WebGateway, endpoint string) error {
 	return c.AttachWebRelease(g, endpoint, "")

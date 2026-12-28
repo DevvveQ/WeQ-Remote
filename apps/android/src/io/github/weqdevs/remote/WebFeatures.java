@@ -78,12 +78,47 @@ final class WebFeatures extends WebChromeClient {
         });
     }
 
-    private String scriptAsset(String name) {
+    private static String scriptAsset(Activity activity, String name) {
         try (InputStream input = activity.getAssets().open(name); java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
             byte[] buffer = new byte[4096]; int count;
             while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
             return new String(output.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         } catch (java.io.IOException ignored) { return ""; }
+    }
+
+    static String bootstrapScript(Activity activity) {
+        StringBuilder script = new StringBuilder(
+            "(function(){" +
+            "var links=window.weqRemoteLinks;" +
+            "if(!links)return;" +
+            "if(!window.weqRemoteConnection)window.weqRemoteConnection={state:'connected',foreground:0};" +
+            "if(!window.weqRemoteShell){" +
+            "window.weqRemoteShell={openMenu:function(){links.openMenu()},reloadRelease:function(){links.reloadRelease()},connectionFailed:function(){links.connectionFailed()}};" +
+            "window.dispatchEvent(new Event('weq-remote-shell-ready'));" +
+            "}" +
+            "if(typeof links.supportsNativeKeyboard==='function'&&links.supportsNativeKeyboard()&&!window.weqRemoteKeyboard){" +
+            "window.weqRemoteKeyboard={phase:'settle',height:0,target:0,durationMs:0,easing:''};" +
+            "}" +
+            "if(typeof window.weqRemoteNetworkCost==='undefined'&&typeof links.networkCost==='function'){" +
+            "try{window.weqRemoteNetworkCost=JSON.parse(links.networkCost());}catch(_){}" +
+            "}" +
+            "if(typeof window.weqRemoteThemeAccent==='undefined'&&typeof links.themeAccent==='function'){" +
+            "try{window.weqRemoteThemeAccent=links.themeAccent()||'';}catch(_){}" +
+            "}" +
+            "function report(){var s=window.weqRemoteStartup;if(s)links.startup(s.state,s.message||'');}" +
+            "if(!window.__weqStartupListener){window.__weqStartupListener=true;window.addEventListener('weq-remote-startup',report);}" +
+            "report();" +
+            "})();\n"
+        );
+        String connection = scriptAsset(activity, "web-connection-health.js");
+        if (!connection.isEmpty()) script.append(connection).append('\n');
+        String resource = scriptAsset(activity, "web-startup-progress.js");
+        if (!resource.isEmpty()) script.append(resource).append('\n');
+        return script.toString();
+    }
+
+    private String scriptAsset(String name) {
+        return scriptAsset(activity, name);
     }
     private void releaseDirectFile(String url) {
         String prefix = origin + "/_weq-remote-local/direct/";
@@ -179,6 +214,13 @@ final class WebFeatures extends WebChromeClient {
         }
         @android.webkit.JavascriptInterface public String themeAccent() {
             return activity instanceof MainActivity ? ((MainActivity) activity).webThemeAccent() : "";
+        }
+        @android.webkit.JavascriptInterface public void themeMode(String mode) {
+            if (!"light".equals(mode) && !"dark".equals(mode)) return;
+            activity.runOnUiThread(() -> {
+                if (!closed && WebAccess.sameOrigin(origin, view.getUrl()) && activity instanceof MainActivity)
+                    ((MainActivity) activity).receiveWebThemeMode(view, mode);
+            });
         }
         @android.webkit.JavascriptInterface public void resources(String payload) {
             if (payload == null || payload.length() > 512) return;

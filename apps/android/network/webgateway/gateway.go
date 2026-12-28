@@ -54,6 +54,7 @@ type Gateway struct {
 	workspaceSeen       atomic.Bool
 	workspaceDocument   workspaceDocument // protected by mu
 	waitingWorkspace    bool              // protected by releaseMu
+	bootstrapScript     atomic.Value
 }
 
 func Open(token, secret string) (*Gateway, error) {
@@ -82,6 +83,7 @@ func Open(token, secret string) (*Gateway, error) {
 	version := readRelease(g.releases)
 	g.currentRelease.Store(version)
 	g.activeRelease.Store(version)
+	g.bootstrapScript.Store("")
 	g.server = g.newServer()
 	go g.runServer(listener, g.server)
 	return g, nil
@@ -345,6 +347,7 @@ func (g *Gateway) attachRelease(target *url.URL, transport http.RoundTripper, ve
 		if g.cache != nil {
 			g.cache.captureMedia(response)
 		}
+		g.injectBootstrapResponse(response)
 		g.secure(response.Header)
 		return nil
 	}
@@ -412,6 +415,9 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) {
 	cookie, err := r.Cookie("weq_remote_local")
 	if r.Host != g.addr || err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(g.secret)) != 1 || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != g.origin) {
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if g.serveBootstrap(w, r) {
 		return
 	}
 	if g.cache != nil && (r.URL.Path == dataCachePath || strings.HasPrefix(r.URL.Path, dataCachePath+"/")) {

@@ -42,6 +42,9 @@ final class RemoteModel: ObservableObject {
     @Published private(set) var webSession: RemoteWebSession?
     @Published private(set) var webReady = false
     @Published private(set) var webMenuReady = false
+    @Published private(set) var webThemeMode: String?
+    private var loadingOverlayDelay: Task<Void, Never>?
+    private var pendingMenuReady = false
     private var reloadingWebRelease = false
     @Published private(set) var openingCachedWeb = false
     @Published private(set) var webLoadingStage = WebDownloadProgress.loadingMessage
@@ -782,9 +785,13 @@ final class RemoteModel: ObservableObject {
     func adoptWebSession(_ session: RemoteWebSession, cached: Bool = false) {
         session.updateThemeAccent(webThemeAccent)
         session.onNetworkPreference = { [weak self] mode in self?.network.dataSaverMode = mode }
+        loadingOverlayDelay?.cancel()
+        loadingOverlayDelay = nil
+        pendingMenuReady = false
         openingCachedWeb = cached
         webReady = false
         webMenuReady = false
+        webThemeMode = nil
         reloadingWebRelease = false
         webLoadingStage = WebDownloadProgress.loadingMessage
         webDownload = nil
@@ -804,6 +811,12 @@ final class RemoteModel: ObservableObject {
         }
         session.onReady = { [weak self, weak session] in
             guard let self, self.webSession === session else { return }
+            let hadPendingDelay = self.loadingOverlayDelay != nil
+            self.loadingOverlayDelay?.cancel()
+            self.loadingOverlayDelay = nil
+            if hadPendingDelay {
+                self.webMenuReady = self.pendingMenuReady
+            }
             self.webReady = true
             self.openingCachedWeb = false
             self.health.resume()
@@ -817,7 +830,11 @@ final class RemoteModel: ObservableObject {
         session.onFailure = { [weak self, weak session] error in
             guard let self, self.webSession === session else { return }
             if (error as? URLError)?.code == .cancelled { return }
-            if self.webReady {
+            let pendingReload = self.loadingOverlayDelay != nil
+            self.loadingOverlayDelay?.cancel()
+            self.loadingOverlayDelay = nil
+            self.pendingMenuReady = false
+            if self.webReady && !pendingReload {
                 self.connectionFailed()
                 self.requestConnectionCheck()
             } else { self.failWebLoad(error) }
@@ -836,11 +853,27 @@ final class RemoteModel: ObservableObject {
             guard let self, self.webSession === session else { return }
             self.foregroundPending = false
             self.foregroundRevision = 0
-            self.webReady = false
-            self.webMenuReady = false
             self.webDownload = nil
             self.webDevelopmentProgress = nil
             self.failure = nil
+            self.pendingMenuReady = false
+            let keepDelay = self.webReady || self.loadingOverlayDelay != nil
+            self.loadingOverlayDelay?.cancel()
+            self.loadingOverlayDelay = nil
+            if keepDelay {
+                // 同源切号/快速重载先保留当前页面 250ms，避免瞬间闪出连接首页和双菜单；
+                // 新页面的菜单就绪态单独记在 pendingMenuReady，超时或 onReady 时再统一落盘。
+                self.loadingOverlayDelay = Task { @MainActor [weak self, weak session] in
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    guard !Task.isCancelled, let self, self.webSession === session else { return }
+                    self.loadingOverlayDelay = nil
+                    self.webReady = false
+                    self.webMenuReady = self.pendingMenuReady
+                }
+            } else {
+                self.webReady = false
+                self.webMenuReady = false
+            }
         }
         session.onMenu = { [weak self] in self?.showingDetails = true }
         session.onReloadRelease = { [weak self, weak session] in
@@ -862,8 +895,15 @@ final class RemoteModel: ObservableObject {
             }
         }
         session.onMenuReady = { [weak self, weak session] ready in
-            guard let self, self.webSession === session, self.webMenuReady != ready else { return }
-            self.webMenuReady = ready
+            guard let self, self.webSession === session else { return }
+            self.pendingMenuReady = ready
+            if self.loadingOverlayDelay == nil, self.webMenuReady != ready {
+                self.webMenuReady = ready
+            }
+        }
+        session.onThemeMode = { [weak self, weak session] mode in
+            guard let self, self.webSession === session, self.webThemeMode != mode else { return }
+            self.webThemeMode = mode
         }
         webSession = session
     }
@@ -894,6 +934,9 @@ final class RemoteModel: ObservableObject {
         default:
             failure = .init(kind: .webLoad, detail: recovery)
         }
+        loadingOverlayDelay?.cancel()
+        loadingOverlayDelay = nil
+        pendingMenuReady = false
         webDownload = nil
         webDevelopmentProgress = nil
         webReady = false
@@ -1383,8 +1426,12 @@ final class RemoteModel: ObservableObject {
         reconnectPaused = true
         for session in probingSessions.values { session.invalidateAndCancel() }
         probingSessions.removeAll()
+        loadingOverlayDelay?.cancel()
+        loadingOverlayDelay = nil
+        pendingMenuReady = false
         webReady = false
         webMenuReady = false
+        webThemeMode = nil
         reloadingWebRelease = false
         openingCachedWeb = false
         webSession?.close()

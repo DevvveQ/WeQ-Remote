@@ -157,6 +157,9 @@ func (g *Gateway) serveRelease(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		http.SetCookie(w, &http.Cookie{Name: releaseCookie, Value: version, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		body := []byte(strings.Replace(string(document), "<head>", `<head><meta name="weq-local-web-release" content="`+version+`">`, 1))
+		if g.bootstrap() != "" {
+			body, _ = injectBootstrapHTML(body)
+		}
 		if r.Method != http.MethodHead {
 			_, _ = w.Write(body)
 		}
