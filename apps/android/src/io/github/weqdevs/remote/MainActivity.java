@@ -100,10 +100,20 @@ public final class MainActivity extends Activity {
     private View webShell, webViewNotice, setupMenu, fallbackMenu;
     private boolean webMenuReady, insetWebView, webKeyboardManaged, webViewNoticeDismissed;
     private int webKeyboardEpoch;
+    private static final long LOADING_OVERLAY_DELAY_MS = 250L;
     private boolean fallbackMenuDelayed;
+    private boolean setupOverlayDelayed;
     private final Runnable revealFallbackMenu = () -> {
         fallbackMenuDelayed = false;
         if (fallbackMenu != null) renderConnectionMenu();
+    };
+    private final Runnable restoreLoadingOverlay = () -> {
+        setupOverlayDelayed = false;
+        if (this.webView != null && !this.webLoaded && !hasWebFailure() && !isDestroyed() && !isFinishing()) {
+            showSetup();
+            applyWebThemeAppearance();
+            render();
+        }
     };
     private boolean setupProgressFramePending;
     private String cachedBootstrapScript;
@@ -1902,6 +1912,8 @@ public final class MainActivity extends Activity {
     }
 
     private void reloadWebView(String targetURL) {
+        main.removeCallbacks(restoreLoadingOverlay);
+        setupOverlayDelayed = false;
         webLoaded = false;
         webMenuReady = false;
         webKeyboardManaged = false;
@@ -2511,7 +2523,9 @@ public final class MainActivity extends Activity {
 
     private void showWeb(String origin, String localSecret, int revision, boolean showProgress, String startupPath) {
         main.removeCallbacks(revealFallbackMenu);
+        main.removeCallbacks(restoreLoadingOverlay);
         fallbackMenuDelayed = false;
+        setupOverlayDelayed = false;
         webThemeMode = null;
         webLoaded = false;
         webMenuReady = false;
@@ -2546,6 +2560,7 @@ public final class MainActivity extends Activity {
                     @Override public void onPageStarted(android.webkit.WebView view, String url, android.graphics.Bitmap icon) {
                         if (webView != page) return;
                         boolean wasLoaded = webLoaded;
+                        boolean delayOverlay = wasLoaded || setupOverlayDelayed;
                         boolean keepDelay = (webLoaded && webMenuReady) || fallbackMenuDelayed;
                         webStartupRevision++;
                         foregroundPending = false;
@@ -2554,10 +2569,18 @@ public final class MainActivity extends Activity {
                         webMenuReady = false;
                         webKeyboardManaged = false;
                         webKeyboardEpoch++;
-                        if (wasLoaded && setupView.getParent() != null) {
-                            setupView.animate().cancel();
-                            surface.removeView(setupView);
-                            setupView.setAlpha(1f);
+                        main.removeCallbacks(restoreLoadingOverlay);
+                        if (delayOverlay) {
+                            // 对齐 iOS：同源切页或重载先保留画面 250ms 防闪，超时仍未就绪再盖回原生加载页。
+                            setupOverlayDelayed = true;
+                            if (setupView.getParent() != null) {
+                                setupView.animate().cancel();
+                                surface.removeView(setupView);
+                                setupView.setAlpha(1f);
+                            }
+                            main.postDelayed(restoreLoadingOverlay, LOADING_OVERLAY_DELAY_MS);
+                        } else {
+                            setupOverlayDelayed = false;
                         }
                         main.removeCallbacks(revealFallbackMenu);
                         if (keepDelay) {
@@ -2707,6 +2730,8 @@ public final class MainActivity extends Activity {
     private void showWebPage() {
         if (webLoaded) return;
         main.removeCallbacks(webStartupTimeout);
+        main.removeCallbacks(restoreLoadingOverlay);
+        setupOverlayDelayed = false;
         webLoaded = true;
         webDevelopmentProgress = null;
         health.resume(SystemClock.elapsedRealtime());
@@ -2816,7 +2841,9 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(reconnectPoll);
         main.removeCallbacks(webStartupTimeout);
         main.removeCallbacks(revealFallbackMenu);
+        main.removeCallbacks(restoreLoadingOverlay);
         fallbackMenuDelayed = false;
+        setupOverlayDelayed = false;
         webThemeMode = null;
         busy = false; restoring = false; webLoaded = false; webMenuReady = false;
         failure = new HomeFailure(kind, detail);
@@ -2888,7 +2915,9 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(healthDeadline);
         main.removeCallbacks(webStartupTimeout);
         main.removeCallbacks(revealFallbackMenu);
+        main.removeCallbacks(restoreLoadingOverlay);
         fallbackMenuDelayed = false;
+        setupOverlayDelayed = false;
         webThemeMode = null;
         webLoaded = false;
         foregroundPending = false;
