@@ -205,6 +205,10 @@ struct RemoteView: View {
                 Section {
                     Text(switchError).font(.subheadline).foregroundStyle(Color(uiColor: .systemRed))
                 }
+            } else if let refreshNotice = model.routeRefreshNotice {
+                Section {
+                    Text(refreshNotice).font(.subheadline).foregroundStyle(Color(uiColor: .systemGreen))
+                }
             }
             Section {
                 Button {
@@ -312,7 +316,7 @@ struct RemoteView: View {
                     Task { await model.probeAllRoutes() }
                 } label: {
                     HStack {
-                        Text(model.probingRoutes ? "正在探测…" : "探测全部")
+                        Text(model.probingRoutes ? "正在刷新与探测…" : "刷新并探测")
                         Spacer()
                         if model.probingRoutes { ProgressView() }
                     }
@@ -322,6 +326,7 @@ struct RemoteView: View {
         }
         .navigationTitle("连接方式与地址")
         .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { model.clearRouteRefreshNotice() }
         .sheet(isPresented: $showingAddRoute) { addRouteSheet }
     }
 

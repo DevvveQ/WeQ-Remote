@@ -63,6 +63,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService closer = Executors.newSingleThreadExecutor();
     private final ExecutorService pathWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService probeWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService discoveryWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService routeSyncWorker = Executors.newSingleThreadExecutor();
     private final Network tailscale = Androidnet.newNetwork();
     private Client node;
@@ -75,6 +76,7 @@ public final class MainActivity extends Activity {
     private String fingerprint;
     private String connectionRoutes;
     private String routeSwitchError;
+    private String routeRefreshNotice;
     private boolean switchingRoute, probingRoutes, decodingPhoto;
     private int photoDecodeGeneration;
     private final java.util.Map<String, RouteProbeEntry> routeProbes = new java.util.HashMap<>();
@@ -409,7 +411,7 @@ public final class MainActivity extends Activity {
         stopNetwork(true);
         closer.submit(tailscale::destroy);
         main.removeCallbacksAndMessages(null);
-        worker.shutdownNow(); cacheWorker.shutdownNow(); pathWorker.shutdownNow(); probeWorker.shutdownNow(); routeSyncWorker.shutdownNow(); closer.shutdown();
+        worker.shutdownNow(); cacheWorker.shutdownNow(); pathWorker.shutdownNow(); probeWorker.shutdownNow(); discoveryWorker.shutdownNow(); routeSyncWorker.shutdownNow(); closer.shutdown();
         super.onDestroy();
     }
     @Override protected void onNewIntent(Intent intent) {
@@ -1153,7 +1155,7 @@ public final class MainActivity extends Activity {
             .setTitle("连接方式与地址")
             .setView(scroll)
             .setPositiveButton("添加地址", null)
-            .setNeutralButton("探测全部", null)
+            .setNeutralButton("刷新并探测", null)
             .setNegativeButton("关闭", null)
             .create();
         Runnable paint = () -> {
@@ -1164,7 +1166,7 @@ public final class MainActivity extends Activity {
             Button probeButton = dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL);
             if (probeButton != null) {
                 probeButton.setEnabled(!probingRoutes);
-                probeButton.setText(probingRoutes ? "探测中…" : "探测全部");
+                probeButton.setText(probingRoutes ? "刷新中…" : "刷新并探测");
             }
             Button addButton = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
             if (addButton != null) {
@@ -1173,9 +1175,11 @@ public final class MainActivity extends Activity {
             content.removeAllViews();
             String hintText = routeSwitchError != null ? routeSwitchError
                 : switchingRoute ? "正在切换连接…"
-                : "默认自动并发探测。手动固定某条地址后，连不上时不会自动回退，可随时切回自动。";
+                : routeRefreshNotice != null ? routeRefreshNotice
+                : "默认自动并发探测。点「刷新并探测」可同步电脑最新地址并扫描局域网新地址；手动固定某条地址后不会自动回退。";
             TextView hint = text(hintText, 13);
-            hint.setTextColor(routeSwitchError != null ? Color.rgb(198, 40, 40) : Color.GRAY);
+            hint.setTextColor(routeSwitchError != null ? Color.rgb(198, 40, 40)
+                : routeRefreshNotice != null ? Color.rgb(21, 128, 61) : Color.GRAY);
             LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(-1, -2);
             hintParams.bottomMargin = dp(8);
             content.addView(hint, hintParams);
@@ -1241,7 +1245,12 @@ public final class MainActivity extends Activity {
             }
         };
         refreshRoutesDialog = paint;
-        dialog.setOnDismissListener(d -> { if (refreshRoutesDialog == paint) refreshRoutesDialog = null; });
+        dialog.setOnDismissListener(d -> {
+            if (refreshRoutesDialog == paint) {
+                refreshRoutesDialog = null;
+                routeRefreshNotice = null;
+            }
+        });
         dialog.setOnShowListener(d -> {
             Button probeButton = dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL);
             probeButton.setOnClickListener(v -> probeAllRoutes());
@@ -1375,6 +1384,8 @@ public final class MainActivity extends Activity {
         if (current == null) return;
         final String credential = current.optString("token", "");
         final String pin = current.optString("fingerprint", "");
+        final boolean useEmbedded = ConnectionStore.allowsEmbedded(current);
+        final boolean isManual = ConnectionStore.manualEndpoints(current).contains(candidate);
         final String rawEndpoints = new org.json.JSONArray().put(candidate).toString();
         final String identity = ConnectionStore.validEnrollment(current.optString("enrollment"));
         final String directory = identity == null ? new java.io.File(getNoBackupFilesDir(), "tailnet").getAbsolutePath()
@@ -1386,27 +1397,93 @@ public final class MainActivity extends Activity {
         probeWorker.execute(() -> {
             String raw = tailscale.probeRoutes(directory, rawEndpoints, pin, credential, 8000);
             RouteProbeEntry entry = null;
+            JSONObject mergedCatalog = null;
+            String rawCatalogJson = null;
             try {
                 org.json.JSONArray array = new org.json.JSONArray(raw);
                 if (array.length() > 0) {
                     JSONObject row = array.getJSONObject(0);
                     Long connectMs = row.has("connectMs") && !row.isNull("connectMs") ? row.getLong("connectMs") : null;
-                    entry = new RouteProbeEntry(row.optBoolean("ok", false), row.optLong("latencyMs", 0), connectMs, row.optString("error", ""));
+                    boolean ok = row.optBoolean("ok", false);
+                    entry = new RouteProbeEntry(ok, row.optLong("latencyMs", 0), connectMs, row.optString("error", ""));
+                    JSONObject catalog = ok ? row.optJSONObject("connectionRoutes") : null;
+                    if (catalog != null) {
+                        rawCatalogJson = catalog.toString();
+                        String merged = Androidnet.mergeRouteCatalog(rawCatalogJson, candidate, pin, useEmbedded, !isManual);
+                        if (!merged.isEmpty()) mergedCatalog = new JSONObject(merged);
+                    }
                 }
             } catch (Exception ignored) { }
             final RouteProbeEntry result = entry;
+            final JSONObject finalCatalog = mergedCatalog;
+            final String finalRawCatalog = rawCatalogJson;
             main.post(() -> {
                 probingEndpoints.remove(candidate);
                 if (result == null || !selectedID.equals(savedComputers.selected)) {
                     if (refreshRoutesDialog != null) refreshRoutesDialog.run();
                     return;
                 }
+                if (finalCatalog != null && applyProbedCatalog(finalCatalog, finalRawCatalog, credential, pin, useEmbedded)) {
+                    routeRefreshNotice = "已从电脑同步最新地址列表";
+                }
                 JSONObject latest = savedComputers.current();
-                if (latest == null || !ConnectionStore.availableEndpoints(latest).contains(candidate)) return;
-                routeProbes.put(candidate, result);
+                if (latest == null) return;
+                if (ConnectionStore.availableEndpoints(latest).contains(candidate)) {
+                    routeProbes.put(candidate, result);
+                }
                 if (refreshRoutesDialog != null) refreshRoutesDialog.run();
             });
         });
+    }
+    private boolean applyProbedCatalog(JSONObject mergedCatalog, String rawCatalogJson, String credential, String knownPin, boolean useEmbedded) {
+        JSONObject latest = savedComputers.current();
+        if (latest == null || mergedCatalog == null || !credential.equals(ConnectionStore.id(latest))) return false;
+        java.util.List<String> previousReported = ConnectionStore.reportedEndpoints(latest);
+        String previousPin = latest.optString("fingerprint", "");
+        java.util.List<String> nextReported = new java.util.ArrayList<>();
+        org.json.JSONArray arr = mergedCatalog.optJSONArray("endpoints");
+        if (arr == null || arr.length() == 0) return false;
+        for (int i = 0; i < arr.length(); i++) {
+            String item = arr.optString(i, "");
+            if (!item.isEmpty()) nextReported.add(item);
+        }
+        String nextPin = mergedCatalog.optString("fingerprint", previousPin);
+        boolean changed = !previousReported.equals(nextReported) || !Objects.equals(previousPin, nextPin);
+        if (changed) {
+            try {
+                // 离线态下本地成员变量可能为空，先补齐再交由 saveConnectionRoutes 统一校验并落盘。
+                if (connectionRoutes == null && !previousReported.isEmpty()) {
+                    connectionRoutes = new org.json.JSONArray(previousReported).toString();
+                }
+                saveConnectionRoutes(mergedCatalog, credential);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        final Client liveClient = node;
+        final String liveEntry = endpoint;
+        if (liveClient != null && liveEntry != null && rawCatalogJson != null && credential.equals(token)) {
+            routeSyncWorker.execute(() -> liveClient.refreshRoutes(liveEntry, credential, knownPin, rawCatalogJson, useEmbedded));
+        }
+        return changed;
+    }
+    private boolean isNonFatalRouteError(Exception e) {
+        String message = e == null ? null : e.getMessage();
+        if (message == null) return true;
+        return !message.contains("设备未授权") && !message.contains("不兼容");
+    }
+    private boolean tryDiscoverAndSelect(Client client, String pin, java.util.Collection<String> triedEndpoints, long timeoutMillis) throws Exception {
+        if (client == null || pin == null || pin.isEmpty()) return false;
+        java.util.List<String> discovered = AndroidLanDiscovery.discover(getApplicationContext(), pin, LanDiscovery.DEFAULT_TIMEOUT_MS);
+        java.util.List<String> candidates = LanDiscovery.filterNewCandidates(discovered, triedEndpoints);
+        if (candidates.isEmpty()) return false;
+        try {
+            client.selectDiscoveredRoutes(new org.json.JSONArray(candidates).toString(), timeoutMillis);
+            return true;
+        } catch (Exception e) {
+            if (!isNonFatalRouteError(e)) throw e;
+            return false;
+        }
     }
     private Button routeChoiceButton(String label, boolean enabled, Runnable action) {
         Button button = new Button(this);
@@ -1427,31 +1504,122 @@ public final class MainActivity extends Activity {
         if (list.isEmpty()) return;
         final String credential = current.optString("token", "");
         final String pin = current.optString("fingerprint", "");
+        final boolean useEmbedded = ConnectionStore.allowsEmbedded(current);
+        final java.util.Set<String> manualSet = new java.util.HashSet<>(ConnectionStore.manualEndpoints(current));
         final String rawEndpoints = new org.json.JSONArray(list).toString();
         final String identity = ConnectionStore.validEnrollment(current.optString("enrollment"));
         final String directory = identity == null ? new java.io.File(getNoBackupFilesDir(), "tailnet").getAbsolutePath()
             : new java.io.File(new java.io.File(getNoBackupFilesDir(), "tailnet"), identity).getAbsolutePath();
         final String selectedID = ConnectionStore.id(current);
         probingRoutes = true;
+        routeRefreshNotice = null;
         routeProbes.clear();
         if (refreshRoutesDialog != null) refreshRoutesDialog.run();
         probeWorker.execute(() -> {
+            Future<java.util.List<String>> discoveryFuture = !pin.isEmpty()
+                ? discoveryWorker.submit(() -> AndroidLanDiscovery.discover(getApplicationContext(), pin, LanDiscovery.DEFAULT_TIMEOUT_MS))
+                : null;
             String raw = tailscale.probeRoutes(directory, rawEndpoints, pin, credential, 8000);
             java.util.Map<String, RouteProbeEntry> results = new java.util.HashMap<>();
+            String bestCatalogJson = null;
+            String bestCatalogSource = null;
+            boolean bestSourceManual = false;
             try {
                 org.json.JSONArray array = new org.json.JSONArray(raw);
                 for (int i = 0; i < array.length(); i++) {
                     JSONObject row = array.getJSONObject(i);
+                    String ep = row.getString("endpoint");
+                    boolean ok = row.optBoolean("ok", false);
                     Long connectMs = row.has("connectMs") && !row.isNull("connectMs") ? row.getLong("connectMs") : null;
-                    results.put(row.getString("endpoint"), new RouteProbeEntry(
-                        row.optBoolean("ok", false), row.optLong("latencyMs", 0), connectMs, row.optString("error", "")));
+                    results.put(ep, new RouteProbeEntry(ok, row.optLong("latencyMs", 0), connectMs, row.optString("error", "")));
+                    if (ok && bestCatalogJson == null) {
+                        JSONObject catalog = row.optJSONObject("connectionRoutes");
+                        if (catalog != null) {
+                            bestCatalogJson = catalog.toString();
+                            bestCatalogSource = ep;
+                            bestSourceManual = manualSet.contains(ep);
+                        }
+                    }
                 }
             } catch (Exception ignored) { }
+
+            java.util.List<String> discovered = java.util.Collections.emptyList();
+            if (discoveryFuture != null) {
+                try { discovered = discoveryFuture.get(); } catch (Exception ignored) { }
+            }
+            java.util.List<String> discoveredNewList = LanDiscovery.filterNewCandidates(discovered, list);
+            if (discoveredNewList.size() > 8) discoveredNewList = discoveredNewList.subList(0, 8);
+            java.util.Set<String> discoveredNewSet = new java.util.LinkedHashSet<>(discoveredNewList);
+            java.util.LinkedHashSet<String> extraCandidates = new java.util.LinkedHashSet<>(discoveredNewSet);
+            if (bestCatalogJson != null && bestCatalogSource != null) {
+                String preview = Androidnet.mergeRouteCatalog(bestCatalogJson, bestCatalogSource, pin, useEmbedded, !bestSourceManual);
+                if (!preview.isEmpty()) {
+                    try {
+                        org.json.JSONArray arr = new JSONObject(preview).optJSONArray("endpoints");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                String item = arr.optString(i, "");
+                                if (!item.isEmpty() && !list.contains(item) && extraCandidates.size() < 16) extraCandidates.add(item);
+                            }
+                        }
+                    } catch (Exception ignored) { }
+                }
+            }
+
+            boolean discoveredVerified = false;
+            if (!extraCandidates.isEmpty()) {
+                java.util.List<String> extraList = new java.util.ArrayList<>(extraCandidates);
+                String extraRaw = tailscale.probeRoutes(directory, new org.json.JSONArray(extraList).toString(), pin, credential, 8000);
+                try {
+                    org.json.JSONArray array = new org.json.JSONArray(extraRaw);
+                    for (int i = 0; i < array.length(); i++) {
+                        JSONObject row = array.getJSONObject(i);
+                        String ep = row.getString("endpoint");
+                        boolean ok = row.optBoolean("ok", false);
+                        Long connectMs = row.has("connectMs") && !row.isNull("connectMs") ? row.getLong("connectMs") : null;
+                        results.put(ep, new RouteProbeEntry(ok, row.optLong("latencyMs", 0), connectMs, row.optString("error", "")));
+                        if (ok) {
+                            if (discoveredNewSet.contains(ep)) discoveredVerified = true;
+                            JSONObject catalog = row.optJSONObject("connectionRoutes");
+                            if (catalog != null && (bestCatalogJson == null || discoveredNewSet.contains(ep))) {
+                                bestCatalogJson = catalog.toString();
+                                bestCatalogSource = ep;
+                                bestSourceManual = false;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) { }
+            }
+
+            JSONObject mergedCatalog = null;
+            if (bestCatalogJson != null && bestCatalogSource != null) {
+                String merged = Androidnet.mergeRouteCatalog(bestCatalogJson, bestCatalogSource, pin, useEmbedded, !bestSourceManual);
+                if (!merged.isEmpty()) {
+                    try { mergedCatalog = new JSONObject(merged); } catch (Exception ignored) { }
+                }
+            }
+            final JSONObject finalCatalog = mergedCatalog;
+            final String finalRawCatalog = bestCatalogJson;
+            final boolean finalDiscoveredVerified = discoveredVerified;
             main.post(() -> {
                 probingRoutes = false;
                 if (!selectedID.equals(savedComputers.selected)) return;
+                boolean catalogChanged = finalCatalog != null && applyProbedCatalog(finalCatalog, finalRawCatalog, credential, pin, useEmbedded);
+                JSONObject latest = savedComputers.current();
+                java.util.Set<String> keep = new java.util.HashSet<>();
+                if (latest != null) keep.addAll(ConnectionStore.availableEndpoints(latest));
+                if (preferredEndpoint != null) keep.add(preferredEndpoint);
                 routeProbes.clear();
-                routeProbes.putAll(results);
+                for (java.util.Map.Entry<String, RouteProbeEntry> entry : results.entrySet()) {
+                    if (keep.contains(entry.getKey())) routeProbes.put(entry.getKey(), entry.getValue());
+                }
+                if (finalDiscoveredVerified && catalogChanged) {
+                    routeRefreshNotice = "已在局域网发现电脑新地址并同步列表";
+                } else if (finalDiscoveredVerified) {
+                    routeRefreshNotice = "已在局域网发现并验证电脑地址";
+                } else if (catalogChanged) {
+                    routeRefreshNotice = "已从电脑同步最新地址列表";
+                }
                 if (refreshRoutesDialog != null) refreshRoutesDialog.run();
             });
         });
@@ -1513,7 +1681,13 @@ public final class MainActivity extends Activity {
                     candidate = tailscale.newPendingMultiClient(directory, candidateRoutes, pin, credential);
                     if (pinRoute) candidate.pinRoute();
                     else if (!manualJson.isEmpty()) candidate.setManualEndpoints(manualJson, useEmbedded);
-                    candidate.connectRoutes();
+                    try {
+                        candidate.connectRoutes();
+                    } catch (Exception connectErr) {
+                        if (pinRoute || !isNonFatalRouteError(connectErr) || !tryDiscoverAndSelect(candidate, pin, fullList, 8000)) {
+                            throw connectErr;
+                        }
+                    }
                 }
                 long started = SystemClock.elapsedRealtime();
                 String raw = candidate.request(targetEntry, "/v1/status", "GET", credential, "");
@@ -2057,7 +2231,7 @@ public final class MainActivity extends Activity {
         closeWeb();
         generation++;
         pairingInProgress = false; approvalInFlight = false;
-        main.removeCallbacks(approvalPoll); endpoint = null; activeEndpoint = null; routeSwitchError = null; switchingRoute = false; probingRoutes = false; routeProbes.clear(); probingEndpoints.clear(); unversionedComputerWeb = false; token = null; fingerprint = null; connectionRoutes = null; allowsEmbedded = false; claimID = null; paired = false; restoring = false; updatingConnection = false;
+        main.removeCallbacks(approvalPoll); endpoint = null; activeEndpoint = null; routeSwitchError = null; routeRefreshNotice = null; switchingRoute = false; probingRoutes = false; routeProbes.clear(); probingEndpoints.clear(); unversionedComputerWeb = false; token = null; fingerprint = null; connectionRoutes = null; allowsEmbedded = false; claimID = null; paired = false; restoring = false; updatingConnection = false;
         computerVerified = false; failure = null; busy = false;
     }
     private void pair() {
@@ -2150,7 +2324,20 @@ public final class MainActivity extends Activity {
                     node = client;
                     worker.execute(() -> {
                         try {
-                            client.connectRoutes();
+                            try {
+                                client.connectRoutes();
+                            } catch (Exception connectErr) {
+                                boolean canDiscover = !pinRoute && !token.isEmpty() && pin != null && !pin.isEmpty()
+                                    && isNonFatalRouteError(connectErr) && revision == generation && canUseRoute() && !hasWebFailure();
+                                java.util.List<String> tried = new java.util.ArrayList<>();
+                                try {
+                                    org.json.JSONArray arr = new org.json.JSONArray(routes);
+                                    for (int i = 0; i < arr.length(); i++) tried.add(arr.optString(i, ""));
+                                } catch (Exception ignored) { }
+                                if (!canDiscover || !tryDiscoverAndSelect(client, pin, tried, 8000)) {
+                                    throw connectErr;
+                                }
+                            }
                             boolean embedded = client.usesEmbeddedNetwork();
                             String actual = client.activeEndpoint();
                             main.post(() -> {
@@ -2381,6 +2568,8 @@ public final class MainActivity extends Activity {
         final boolean useEmbedded = allowsEmbedded;
         final long timeout = health.requestTimeout();
         final boolean recoverRoutes = health.recovering();
+        final boolean pinnedRoute = preferredEndpoint != null;
+        final java.util.List<String> knownEndpoints = new java.util.ArrayList<>(ConnectionStore.availableEndpoints(savedComputers.current()));
         final boolean liveCheck = webLoaded;
         final WebGateway gateway = webGateway;
         final int epoch = healthEpoch;
@@ -2390,7 +2579,22 @@ public final class MainActivity extends Activity {
             FailureKind failureKind = FailureKind.CONNECTION;
             try {
                 long started = SystemClock.elapsedRealtime();
-                String raw = liveCheck ? client.checkConnection(address, credential, timeout, recoverRoutes) : client.request(address, "/v1/status", "GET", credential, "");
+                String raw;
+                if (liveCheck) {
+                    try {
+                        raw = client.checkConnection(address, credential, timeout, recoverRoutes);
+                    } catch (Exception checkErr) {
+                        boolean canDiscover = recoverRoutes && !pinnedRoute && !knownPin.isEmpty()
+                            && isNonFatalRouteError(checkErr) && revision == generation && epoch == healthEpoch;
+                        if (canDiscover && tryDiscoverAndSelect(client, knownPin, knownEndpoints, Math.max(timeout, 5000L))) {
+                            raw = client.request(address, "/v1/status", "GET", credential, "");
+                        } else {
+                            throw checkErr;
+                        }
+                    }
+                } else {
+                    raw = client.request(address, "/v1/status", "GET", credential, "");
+                }
                 failureKind = FailureKind.VERIFICATION;
                 JSONObject status = response(raw);
                 long milliseconds = SystemClock.elapsedRealtime() - started;
@@ -2461,6 +2665,11 @@ public final class MainActivity extends Activity {
         if (updatingConnection || !Objects.equals(connectionRoutes, nextRoutes) || !Objects.equals(fingerprint, nextPin)) {
             String savedEndpoint = routes == null ? endpoint : routes.getString(0);
             JSONObject current = savedComputers.current();
+            boolean effectiveAllowsEmbedded = updatingConnection ? allowsEmbedded : ConnectionStore.allowsEmbedded(current);
+            String effectiveEnrollment = enrollmentState();
+            if (!updatingConnection && effectiveEnrollment == null && current != null) {
+                effectiveEnrollment = ConnectionStore.validEnrollment(current.optString("enrollment"));
+            }
             java.util.List<String> nextReported = new java.util.ArrayList<>();
             if (routes != null) {
                 for (int i = 0; i < routes.length(); i++) nextReported.add(routes.getString(i));
@@ -2468,16 +2677,16 @@ public final class MainActivity extends Activity {
                 nextReported.add(savedEndpoint);
             }
             java.util.List<String> keptManual = ConnectionStore.keepValidManualEndpoints(
-                current, nextReported, nextPin != null && !nextPin.isEmpty(), allowsEmbedded);
+                current, nextReported, nextPin != null && !nextPin.isEmpty(), effectiveAllowsEmbedded);
             String candidatePreferred = updatingConnection ? preferredEndpoint : ConnectionStore.validPreferredEndpoint(current);
             String savedPreferred = null;
             if (candidatePreferred != null && !candidatePreferred.isEmpty()) {
                 boolean allowedByMode = (Invitation.isDirectEndpoint(candidatePreferred) && nextPin != null && !nextPin.isEmpty())
-                    || (Invitation.isTailnetEndpoint(candidatePreferred) && allowsEmbedded);
+                    || (Invitation.isTailnetEndpoint(candidatePreferred) && effectiveAllowsEmbedded);
                 boolean keptOnUpdate = !updatingConnection || nextReported.contains(candidatePreferred) || keptManual.contains(candidatePreferred);
                 if (allowedByMode && keptOnUpdate) savedPreferred = candidatePreferred;
             }
-            JSONObject computer = ConnectionStore.computer(savedEndpoint, credential, nextPin, nextRoutes, allowsEmbedded, enrollmentState(), savedPreferred, keptManual);
+            JSONObject computer = ConnectionStore.computer(savedEndpoint, credential, nextPin, nextRoutes, effectiveAllowsEmbedded, effectiveEnrollment, savedPreferred, keptManual);
             String savedName = current == null ? "" : current.optString("name", "");
             if (!savedName.isEmpty()) computer.put("name", savedName);
             boolean wasUpdating = updatingConnection;
@@ -2487,7 +2696,7 @@ public final class MainActivity extends Activity {
             preferredEndpoint = savedPreferred;
             updatingConnection = false;
             if (wasUpdating && !keptManual.isEmpty()) {
-                syncManualEndpointsToLiveClient(node, keptManual, allowsEmbedded);
+                syncManualEndpointsToLiveClient(node, keptManual, effectiveAllowsEmbedded);
             }
         }
     }

@@ -487,7 +487,7 @@ func TestProbeRoutesReportsLatencyAndErrorsWithoutStartingEmbedded(t *testing.T)
 			}
 		})}}, false, nil
 	})
-	var results []RouteProbeResult
+	var results []routeProbeResult
 	if err := json.Unmarshal([]byte(encoded), &results); err != nil {
 		t.Fatalf("invalid probe JSON %q: %v", encoded, err)
 	}
@@ -504,12 +504,12 @@ func TestProbeRoutesReportsLatencyAndErrorsWithoutStartingEmbedded(t *testing.T)
 			return nil, errors.New("warm probe failed")
 		})}}, false, nil
 	})
-	var fallbackRes []RouteProbeResult
+	var fallbackRes []routeProbeResult
 	if err := json.Unmarshal([]byte(fallbackEncoded), &fallbackRes); err != nil || len(fallbackRes) != 1 || !fallbackRes[0].OK || fallbackRes[0].ConnectMs != nil {
 		t.Fatalf("unexpected warm-fallback probe result: %s", fallbackEncoded)
 	}
 	embeddedOnly := network.ProbeRoutes(t.TempDir(), `["`+embedded+`"]`, "", token, 500)
-	var embeddedRes []RouteProbeResult
+	var embeddedRes []routeProbeResult
 	if err := json.Unmarshal([]byte(embeddedOnly), &embeddedRes); err != nil || len(embeddedRes) != 1 || embeddedRes[0].OK || embeddedRes[0].Error != "内嵌网络未启动" {
 		t.Fatalf("unexpected idle embedded probe result: %s", embeddedOnly)
 	}
@@ -572,5 +572,78 @@ func TestManualEndpointsSurviveRefreshAndExpandLocalCap(t *testing.T) {
 	}
 	if validRoutes([]string{"https://192.168.1.8:7691"}, "") {
 		t.Fatal("https route without fingerprint must be rejected")
+	}
+}
+
+func TestProbeRoutesReturnsConnectionRoutesAndMergeCatalog(t *testing.T) {
+	oldLAN := "https://192.168.1.8:7691"
+	newLAN := "https://192.168.1.99:7691"
+	pin, token := strings.Repeat("e", 64), strings.Repeat("b", 64)
+	network := NewNetwork()
+	encoded := network.probeRoutes(t.TempDir(), `["`+oldLAN+`"]`, pin, token, 500, func(ctx context.Context, endpoint string) (*Client, bool, error) {
+		return &Client{directEndpoint: endpoint, ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body := `{"product":"WeQ Remote","protocol":1,"scope":"status:read","online":true,"connectionRoutes":{"endpoints":["` + newLAN + `","` + oldLAN + `"],"fingerprint":"` + pin + `"}}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		})}}, false, nil
+	})
+	var results []routeProbeResult
+	if err := json.Unmarshal([]byte(encoded), &results); err != nil {
+		t.Fatalf("invalid probe JSON %q: %v", encoded, err)
+	}
+	if len(results) != 1 || !results[0].OK || results[0].ConnectionRoutes == nil {
+		t.Fatalf("expected connectionRoutes in probe result, got %+v", results)
+	}
+	if len(results[0].ConnectionRoutes.Endpoints) != 2 || results[0].ConnectionRoutes.Endpoints[0] != newLAN {
+		t.Fatalf("unexpected probed catalog: %+v", results[0].ConnectionRoutes)
+	}
+	rawCatalog, _ := json.Marshal(results[0].ConnectionRoutes)
+	merged := MergeRouteCatalog(string(rawCatalog), oldLAN, pin, false, true)
+	if !strings.Contains(merged, newLAN) {
+		t.Fatalf("expected merged catalog to include %s, got %q", newLAN, merged)
+	}
+	if MergeRouteCatalog(string(rawCatalog), oldLAN, strings.Repeat("1", 64), false, true) != "" {
+		t.Fatal("MergeRouteCatalog must reject mismatched known fingerprint")
+	}
+}
+
+func TestSelectDiscoveredRoutesSwitchesActiveAndRejectsPinned(t *testing.T) {
+	staleLAN := "https://192.168.1.8:7691"
+	discoveredLAN := "https://192.168.1.55:7691"
+	pin, token := strings.Repeat("f", 64), strings.Repeat("a", 64)
+	statusBody := `{"product":"WeQ Remote","protocol":1,"scope":"status:read","online":true,"connectionRoutes":{"endpoints":["` + discoveredLAN + `"],"fingerprint":"` + pin + `"}}`
+
+	open := func(_ context.Context, endpoint string) (*Client, error) {
+		return &Client{directEndpoint: endpoint, ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			if endpoint == discoveredLAN {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(statusBody)), Header: make(http.Header)}, nil
+			}
+			return nil, errors.New("offline")
+		})}}, nil
+	}
+
+	routes := &remoteRoutes{endpoints: []string{staleLAN}, pin: pin, clients: make(map[string]*Client), probeToken: token, open: open}
+	defer routes.close()
+	client := &Client{routes: routes}
+	if err := client.ConnectRoutes(); err == nil {
+		t.Fatal("expected initial connect to stale LAN to fail")
+	}
+	if err := client.SelectDiscoveredRoutes(`["`+discoveredLAN+`","http://100.64.0.10:7691"]`, 2000); err != nil {
+		t.Fatalf("SelectDiscoveredRoutes failed: %v", err)
+	}
+	if got := client.ActiveEndpoint(); got != discoveredLAN {
+		t.Fatalf("got active endpoint %q, want %q", got, discoveredLAN)
+	}
+	// 原入口保持不变，且选路拿到的状态应由紧随其后的 /v1/status 直接复用。
+	raw, err := client.Request(staleLAN, "/v1/status", "GET", token, "")
+	if err != nil || !strings.Contains(raw, discoveredLAN) {
+		t.Fatalf("expected cached status via original entry, got raw=%q err=%v", raw, err)
+	}
+
+	// 固定模式下必须拒绝通过发现地址静默切换。
+	pinnedRoutes := &remoteRoutes{endpoints: []string{staleLAN}, pin: pin, pinned: true, clients: make(map[string]*Client), probeToken: token, open: open}
+	defer pinnedRoutes.close()
+	pinnedClient := &Client{routes: pinnedRoutes}
+	if err := pinnedClient.SelectDiscoveredRoutes(`["`+discoveredLAN+`"]`, 2000); err == nil {
+		t.Fatal("pinned route must reject SelectDiscoveredRoutes")
 	}
 }

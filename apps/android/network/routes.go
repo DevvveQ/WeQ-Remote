@@ -260,13 +260,27 @@ func (c *Client) PinRoute() {
 	c.routes.mu.Unlock()
 }
 
-// RouteProbeResult 是逐条探测候选地址的结果。
-type RouteProbeResult struct {
-	Endpoint  string `json:"endpoint"`
-	OK        bool   `json:"ok"`
-	LatencyMs int64  `json:"latencyMs"`
-	ConnectMs *int64 `json:"connectMs,omitempty"`
-	Error     string `json:"error"`
+// routeProbeResult 是逐条探测候选地址的内部 JSON 载体（保持未导出避免 gomobile 绑定未导出指针字段）。
+type routeProbeResult struct {
+	Endpoint         string        `json:"endpoint"`
+	OK               bool          `json:"ok"`
+	LatencyMs        int64         `json:"latencyMs"`
+	ConnectMs        *int64        `json:"connectMs,omitempty"`
+	Error            string        `json:"error"`
+	ConnectionRoutes *routeCatalog `json:"connectionRoutes,omitempty"`
+}
+
+// MergeRouteCatalog 按协议规则校验并合并已通过鉴权的电脑地址目录，供离线探测刷新复用。
+func MergeRouteCatalog(raw, active, knownPin string, allowsEmbedded, preserveActiveInCatalog bool) string {
+	catalog, ok := updatedRoutes(raw, active, knownPin, allowsEmbedded, preserveActiveInCatalog)
+	if !ok {
+		return ""
+	}
+	data, err := json.Marshal(catalog)
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 // ProbeRoutes 并发只读探测全部候选地址（不会启动新内嵌节点，也不影响当前网页连接）。
@@ -285,7 +299,7 @@ func (n *Network) probeRoutes(stateDir, rawEndpoints, fingerprint, token string,
 		timeoutMillis = 12000
 	}
 	timeout := time.Duration(timeoutMillis) * time.Millisecond
-	results := make([]RouteProbeResult, len(endpoints))
+	results := make([]routeProbeResult, len(endpoints))
 	var wg sync.WaitGroup
 	for i, ep := range endpoints {
 		wg.Add(1)
@@ -302,8 +316,8 @@ func (n *Network) probeRoutes(stateDir, rawEndpoints, fingerprint, token string,
 	return string(encoded)
 }
 
-func probeSingleRoute(n *Network, stateDir, endpoint, fingerprint, token string, timeout time.Duration, open func(context.Context, string) (*Client, bool, error)) RouteProbeResult {
-	res := RouteProbeResult{Endpoint: endpoint}
+func probeSingleRoute(n *Network, stateDir, endpoint, fingerprint, token string, timeout time.Duration, open func(context.Context, string) (*Client, bool, error)) routeProbeResult {
+	res := routeProbeResult{Endpoint: endpoint}
 	isEmbedded := validEndpoint(endpoint)
 	isDirect := validDirectEndpoint(endpoint)
 	if !isEmbedded && !isDirect {
@@ -383,48 +397,63 @@ func probeSingleRoute(n *Network, stateDir, endpoint, fingerprint, token string,
 		res.Error = probeErrorMessage(firstCtx, err)
 		return res
 	}
-	if reason := validateProbeStatus(raw); reason != "" {
+	catalog, reason := validateProbeStatus(raw)
+	if reason != "" {
 		res.Error = reason
 		return res
 	}
 	firstMs := time.Since(started).Milliseconds()
 	res.OK = true
+	res.ConnectionRoutes = catalog
 	warmCtx, warmCancel := context.WithTimeout(ctx, 4*time.Second)
 	defer warmCancel()
 	warmStarted := time.Now()
-	if warmRaw, warmErr := client.requestContext(warmCtx, endpoint, "/v1/status", "GET", token, ""); warmErr == nil && validateProbeStatus(warmRaw) == "" {
-		res.LatencyMs = time.Since(warmStarted).Milliseconds()
-		res.ConnectMs = &firstMs
-		return res
+	if warmRaw, warmErr := client.requestContext(warmCtx, endpoint, "/v1/status", "GET", token, ""); warmErr == nil {
+		if warmCatalog, warmReason := validateProbeStatus(warmRaw); warmReason == "" {
+			res.LatencyMs = time.Since(warmStarted).Milliseconds()
+			res.ConnectMs = &firstMs
+			if warmCatalog != nil {
+				res.ConnectionRoutes = warmCatalog
+			}
+			return res
+		}
 	}
 	res.LatencyMs = firstMs
 	return res
 }
 
-func validateProbeStatus(raw string) string {
+func validateProbeStatus(raw string) (*routeCatalog, string) {
 	var envelope struct {
 		Status int    `json:"status"`
 		Body   string `json:"body"`
 	}
 	var reply struct {
-		Product  string `json:"product"`
-		Protocol int    `json:"protocol"`
-		Scope    string `json:"scope"`
-		Online   bool   `json:"online"`
+		Product          string        `json:"product"`
+		Protocol         int           `json:"protocol"`
+		Scope            string        `json:"scope"`
+		Online           bool          `json:"online"`
+		ConnectionRoutes *routeCatalog `json:"connectionRoutes"`
 	}
 	if json.Unmarshal([]byte(raw), &envelope) != nil {
-		return "响应不兼容"
+		return nil, "响应不兼容"
 	}
 	if envelope.Status == 401 {
-		return "未授权"
+		return nil, "未授权"
 	}
 	if envelope.Status < 200 || envelope.Status >= 300 {
-		return fmt.Sprintf("HTTP %d", envelope.Status)
+		return nil, fmt.Sprintf("HTTP %d", envelope.Status)
 	}
 	if json.Unmarshal([]byte(envelope.Body), &reply) != nil || reply.Product != "WeQ Remote" || reply.Protocol != 1 || reply.Scope != "status:read" || !reply.Online {
-		return "响应不兼容"
+		return nil, "响应不兼容"
 	}
-	return ""
+	var validCatalog *routeCatalog
+	if reply.ConnectionRoutes != nil && reply.ConnectionRoutes.Endpoints != nil &&
+		hexCredential(reply.ConnectionRoutes.Pin) &&
+		len(reply.ConnectionRoutes.Endpoints) <= maxProtocolRoutes &&
+		(len(reply.ConnectionRoutes.Endpoints) == 0 || validRoutes(reply.ConnectionRoutes.Endpoints, reply.ConnectionRoutes.Pin)) {
+		validCatalog = reply.ConnectionRoutes
+	}
+	return validCatalog, ""
 }
 
 func probeErrorMessage(ctx context.Context, err error) string {
@@ -485,6 +514,67 @@ func (c *Client) RefreshRoutes(endpoint, token, pin, raw string, allowsEmbedded 
 	return string(data)
 }
 
+// SelectDiscoveredRoutes 在自动选路模式下验证局域网 mDNS 发现的新私网 HTTPS 地址并切换活跃线路。
+// 固定模式（pinned）与缺少证书指纹/令牌的配对一律拒绝；原入口 r.entry 保持不变以兼容已挂载网页网关。
+func (c *Client) SelectDiscoveredRoutes(rawEndpoints string, timeoutMillis int64) error {
+	if c.routes == nil {
+		return errors.New("unsupported connection")
+	}
+	var parsed []string
+	if len(rawEndpoints) == 0 || len(rawEndpoints) > 4096 || json.Unmarshal([]byte(rawEndpoints), &parsed) != nil {
+		return errors.New("invalid discovered endpoints")
+	}
+	r := c.routes
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return errors.New("connection closed")
+	}
+	if r.pinned {
+		return errors.New("route is pinned")
+	}
+	if !hexCredential(r.pin) || !hexCredential(r.probeToken) {
+		return errors.New("missing fingerprint or token")
+	}
+	var candidates []string
+	seen := make(map[string]bool)
+	for _, ep := range parsed {
+		if seen[ep] || !validDirectEndpoint(ep) {
+			continue
+		}
+		seen[ep] = true
+		candidates = append(candidates, ep)
+		if len(candidates) == maxProtocolRoutes {
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return errors.New("no valid discovered endpoints")
+	}
+	parent := r.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	if timeoutMillis <= 0 {
+		timeoutMillis = 8000
+	} else if timeoutMillis > 15000 {
+		timeoutMillis = 15000
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutMillis)*time.Millisecond)
+	defer cancel()
+	if err := r.selectRouteEndpoints(ctx, candidates); err != nil {
+		return err
+	}
+	if !slices.Contains(r.endpoints, r.endpoint) {
+		if len(r.endpoints) >= maxLocalRoutes {
+			r.endpoints = append(r.endpoints[:maxLocalRoutes-1], r.endpoint)
+		} else {
+			r.endpoints = append(r.endpoints, r.endpoint)
+		}
+	}
+	return nil
+}
+
 func (r *remoteRoutes) selectRoute() error {
 	parent := r.ctx
 	if parent == nil {
@@ -494,10 +584,17 @@ func (r *remoteRoutes) selectRoute() error {
 }
 
 func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
+	return r.selectRouteEndpoints(parent, r.endpoints)
+}
+
+func (r *remoteRoutes) selectRouteEndpoints(parent context.Context, targetEndpoints []string) error {
 	if r.closed {
 		return errors.New("connection closed")
 	}
-	if r.entry == "" {
+	if len(targetEndpoints) == 0 {
+		return errors.New("无法连接电脑，请检查局域网或 Tailscale 连接")
+	}
+	if r.entry == "" && len(r.endpoints) > 0 {
 		r.entry = r.endpoints[0]
 	}
 	type candidate struct {
@@ -517,7 +614,7 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 	var workers [][]candidate
 	var embedded []candidate
 	var lanDelay, systemDelay time.Duration
-	for _, endpoint := range r.endpoints {
+	for _, endpoint := range targetEndpoints {
 		entry := candidate{endpoint: endpoint, client: r.clients[endpoint]}
 		if strings.HasPrefix(endpoint, "http:") {
 			embedded = append(embedded, entry)
@@ -535,7 +632,7 @@ func (r *remoteRoutes) selectRouteContext(parent context.Context) error {
 		workers = append(workers, embedded)
 	}
 	pin, probeToken := r.pin, r.probeToken
-	results := make(chan outcome, len(r.endpoints))
+	results := make(chan outcome, len(targetEndpoints))
 	var pending sync.WaitGroup
 	// 各种连接方式同时启动；同类 HTTPS 备用地址错峰，内嵌路径共用一个 worker。
 	for _, worker := range workers {
