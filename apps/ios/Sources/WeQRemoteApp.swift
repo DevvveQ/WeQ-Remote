@@ -88,8 +88,16 @@ struct RemoteView: View {
         if model.failure?.kind.retriesWeb == true { return nil }
         if model.webSession != nil, !model.webReady { return model.webLoadingStage }
         if model.code != nil { return "等待电脑确认" }
-        if model.busy { return model.paired ? "正在验证电脑授权" : "正在连接电脑" }
+        if model.busy {
+            if model.discoveringLan { return "正在局域网查找电脑…" }
+            return model.paired ? "正在验证电脑授权" : "正在连接电脑"
+        }
         return nil
+    }
+
+    private func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     private var hasWebRecovery: Bool {
@@ -136,11 +144,32 @@ struct RemoteView: View {
         }
         .tint(accent)
         .sheet(isPresented: $model.showingDetails) { detailsSheet }
+        .sheet(isPresented: $model.showingRoutes) {
+            NavigationStack {
+                routesView
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { model.showingRoutes = false } } }
+            }
+            .tint(accent)
+        }
     }
 
     private var detailsSheet: some View {
         NavigationStack {
             List {
+                if let preferred = model.preferredEndpoint,
+                   model.health.warning == .connection || model.failure?.kind == .connection || (model.webSession != nil && !model.connected) {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("当前已固定地址（\(preferred.absoluteString)），无法自动切换或局域网发现。连不上时可切回自动选路或更换地址。")
+                                .font(.subheadline)
+                                .foregroundStyle(Color(uiColor: .systemRed))
+                            Button("切回自动选路") {
+                                Task { await model.selectRoutePreference(nil) }
+                            }
+                            .disabled(model.switchingRoute || model.pairingInProgress)
+                        }
+                    }
+                }
                 if showsWebPage || model.openingCachedWeb {
                     Section("电脑") { computerChoices }
                 }
@@ -201,13 +230,49 @@ struct RemoteView: View {
         let active = model.activeEndpoint
         let hasManual = !manual.isEmpty
         return List {
+            if model.switchingRoute {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在切换连接…").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if model.localNetworkPermissionDenied {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("未开启本地网络权限，无法在局域网自动发现或连接电脑。请在系统设置中允许 WeQ Remote 访问本地网络。")
+                            .font(.subheadline)
+                            .foregroundStyle(Color(uiColor: .systemOrange))
+                        Button("打开系统设置") { openAppSettings() }
+                    }
+                }
+            }
             if let switchError = model.routeSwitchError {
                 Section {
                     Text(switchError).font(.subheadline).foregroundStyle(Color(uiColor: .systemRed))
                 }
             } else if let refreshNotice = model.routeRefreshNotice {
                 Section {
-                    Text(refreshNotice).font(.subheadline).foregroundStyle(Color(uiColor: .systemGreen))
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            if refreshNotice.kind == .progress {
+                                ProgressView()
+                            }
+                            Text(refreshNotice.message)
+                                .font(.subheadline)
+                                .foregroundStyle(
+                                    refreshNotice.kind == .success ? Color(uiColor: .systemGreen) :
+                                        refreshNotice.kind == .warning ? Color(uiColor: .systemOrange) : .secondary
+                                )
+                        }
+                        if refreshNotice.offersReconnect && preferred == nil {
+                            Button("使用自动选路立即重连") {
+                                Task { await model.selectRoutePreference(nil) }
+                            }
+                            .disabled(model.switchingRoute || model.pairingInProgress || model.probingRoutes)
+                        }
+                    }
                 }
             }
             Section {
@@ -217,7 +282,10 @@ struct RemoteView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("自动（并发探测，推荐）")
-                            Text("同时探测局域网与 Tailscale，使用最先响应的地址").font(.caption).foregroundStyle(.secondary)
+                            Text(preferred == nil && !model.connected
+                                ? "同时探测局域网与 Tailscale；点击可立即重新选路"
+                                : "同时探测局域网与 Tailscale，使用最先响应的地址")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if preferred == nil { Image(systemName: "checkmark").foregroundStyle(accent) }
@@ -282,7 +350,7 @@ struct RemoteView: View {
                             Button("移除", role: .destructive) {
                                 Task { await model.removeManualEndpoint(url) }
                             }
-                            .disabled(model.switchingRoute || model.pairingInProgress)
+                            .disabled(model.probingRoutes || model.switchingRoute || model.pairingInProgress)
                         }
                     }
                     .contextMenu {
@@ -292,16 +360,16 @@ struct RemoteView: View {
                             } label: {
                                 Label("移除手动地址", systemImage: "trash")
                             }
-                            .disabled(model.switchingRoute || model.pairingInProgress)
+                            .disabled(model.probingRoutes || model.switchingRoute || model.pairingInProgress)
                         }
                     }
                 }
             } header: {
                 Text("已保存地址")
             } footer: {
-                if hasManual {
-                    Text("左滑或长按手动添加的地址可移除。")
-                }
+                Text(hasManual
+                    ? "点击单条地址将固定连接（不自动回退）；仅重连请点上方「自动」。左滑或长按手动添加的地址可移除。"
+                    : "点击单条地址将固定连接（不自动回退）；仅重连请点上方「自动」。")
             }
             Section {
                 Button {
@@ -311,7 +379,7 @@ struct RemoteView: View {
                 } label: {
                     Label("手动添加地址", systemImage: "plus.circle")
                 }
-                .disabled(model.switchingRoute || model.pairingInProgress || model.manualEndpoints.count >= SavedConnection.maxManualEndpoints)
+                .disabled(model.probingRoutes || model.switchingRoute || model.pairingInProgress || model.manualEndpoints.count >= SavedConnection.maxManualEndpoints)
                 Button {
                     Task { await model.probeAllRoutes() }
                 } label: {
@@ -321,7 +389,9 @@ struct RemoteView: View {
                         if model.probingRoutes { ProgressView() }
                     }
                 }
-                .disabled(model.probingRoutes || model.availableEndpoints.isEmpty)
+                .disabled(model.probingRoutes || model.switchingRoute || model.pairingInProgress || model.availableEndpoints.isEmpty)
+            } footer: {
+                Text("「刷新并探测」会并发测速已有地址、同步电脑最新上报列表，并扫描同局域网内的新地址。")
             }
         }
         .navigationTitle("连接方式与地址")
@@ -670,7 +740,10 @@ struct RemoteView: View {
             if let progress = model.webDevelopmentProgress { return progress.detail + note }
             return (model.computerAddress ?? "页面准备好后自动进入") + note
         }
-        if model.busy { return model.computerAddress ?? "正在准备与电脑的连接" }
+        if model.busy {
+            if model.discoveringLan { return "旧地址暂不可达，正在搜索同局域网的电脑" }
+            return model.computerAddress ?? "正在准备与电脑的连接"
+        }
         if model.error != nil { return model.computerAddress ?? "" }
         if !model.addingComputer, let computer = model.selectedComputer {
             return computer.name == nil ? "已保存的电脑" : computer.address
@@ -725,6 +798,15 @@ struct RemoteView: View {
                     Task { await model.selectRoutePreference(nil) }
                 }
                 .buttonStyle(.bordered)
+            } else if model.failure?.kind == .connection, !model.addingComputer, model.selectedComputer != nil, model.preferredEndpoint == nil, !model.webReady {
+                HStack(spacing: 10) {
+                    if model.localNetworkPermissionDenied {
+                        Button("打开系统设置") { openAppSettings() }
+                            .buttonStyle(.bordered)
+                    }
+                    Button("连接方式与地址") { model.showingRoutes = true }
+                        .buttonStyle(.bordered)
+                }
             }
             if let credentialError = model.credentialsError, !model.webReady {
                 VStack(spacing: 8) {

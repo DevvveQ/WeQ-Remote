@@ -495,10 +495,10 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     var onThemeMode: ((String) -> Void)?
     var onConnectionFailure: (() -> Void)?
 
-    func updateConnectionHealth(warning: ConnectionHealth.Warning?, recovery: Int, foreground: Int) {
+    func updateConnectionHealth(warning: ConnectionHealth.Warning?, recovery: Int, foreground: Int, pinned: Bool = false) {
         guard !closed else { return }
         let state = warning == .network ? "network" : warning == .connection ? "connection" : "connected"
-        view.evaluateJavaScript("window.weqRemoteConnection={state:'\(state)',recovery:\(recovery),foreground:\(foreground)};window.dispatchEvent(new Event('weq-remote-connection'));", completionHandler: nil)
+        view.evaluateJavaScript("window.weqRemoteConnection={state:'\(state)',recovery:\(recovery),foreground:\(foreground),pinned:\(pinned ? "true" : "false")};window.dispatchEvent(new Event('weq-remote-connection'));", completionHandler: nil)
     }
 
     func updateWindowLayout(_ layout: RemoteWindowLayout) {

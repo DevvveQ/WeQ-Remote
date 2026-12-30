@@ -609,12 +609,28 @@ func TestProbeRoutesReturnsConnectionRoutesAndMergeCatalog(t *testing.T) {
 func TestSelectDiscoveredRoutesSwitchesActiveAndRejectsPinned(t *testing.T) {
 	staleLAN := "https://192.168.1.8:7691"
 	discoveredLAN := "https://192.168.1.55:7691"
+	cgnatHTTPS := "https://100.64.0.10:7691"
 	pin, token := strings.Repeat("f", 64), strings.Repeat("a", 64)
 	statusBody := `{"product":"WeQ Remote","protocol":1,"scope":"status:read","online":true,"connectionRoutes":{"endpoints":["` + discoveredLAN + `"],"fingerprint":"` + pin + `"}}`
 
+	for _, good := range []string{"https://10.0.0.8:7691", "https://172.16.4.2:7691", discoveredLAN} {
+		if !validLanDirectEndpoint(good) {
+			t.Fatalf("validLanDirectEndpoint rejected RFC 1918 endpoint %q", good)
+		}
+	}
+	for _, bad := range []string{cgnatHTTPS, "http://192.168.1.55:7691", "https://127.0.0.1:7691", "https://169.254.1.2:7691", "https://8.8.8.8:7691", "https://[fd00::1]:7691"} {
+		if validLanDirectEndpoint(bad) {
+			t.Fatalf("validLanDirectEndpoint accepted non-LAN endpoint %q", bad)
+		}
+	}
+
+	var dialedNonLan atomic.Bool
 	open := func(_ context.Context, endpoint string) (*Client, error) {
+		if endpoint == cgnatHTTPS {
+			dialedNonLan.Store(true)
+		}
 		return &Client{directEndpoint: endpoint, ctx: context.Background(), http: &http.Client{Transport: assetRoundTripFunc(func(*http.Request) (*http.Response, error) {
-			if endpoint == discoveredLAN {
+			if endpoint == discoveredLAN || endpoint == cgnatHTTPS {
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(statusBody)), Header: make(http.Header)}, nil
 			}
 			return nil, errors.New("offline")
@@ -627,8 +643,18 @@ func TestSelectDiscoveredRoutesSwitchesActiveAndRejectsPinned(t *testing.T) {
 	if err := client.ConnectRoutes(); err == nil {
 		t.Fatal("expected initial connect to stale LAN to fail")
 	}
-	if err := client.SelectDiscoveredRoutes(`["`+discoveredLAN+`","http://100.64.0.10:7691"]`, 2000); err != nil {
+	// CGNAT HTTPS 必须被局域网 mDNS 发现边界拒绝，不能当作合法局域网发现候选拨号。
+	if err := client.SelectDiscoveredRoutes(`["`+cgnatHTTPS+`"]`, 2000); err == nil {
+		t.Fatal("SelectDiscoveredRoutes must reject CGNAT HTTPS endpoint")
+	}
+	if dialedNonLan.Load() {
+		t.Fatal("SelectDiscoveredRoutes dialed rejected CGNAT HTTPS endpoint")
+	}
+	if err := client.SelectDiscoveredRoutes(`["`+cgnatHTTPS+`","`+discoveredLAN+`","http://100.64.0.10:7691"]`, 2000); err != nil {
 		t.Fatalf("SelectDiscoveredRoutes failed: %v", err)
+	}
+	if dialedNonLan.Load() {
+		t.Fatal("SelectDiscoveredRoutes dialed CGNAT HTTPS endpoint alongside RFC 1918 candidate")
 	}
 	if got := client.ActiveEndpoint(); got != discoveredLAN {
 		t.Fatalf("got active endpoint %q, want %q", got, discoveredLAN)

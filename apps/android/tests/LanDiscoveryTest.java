@@ -63,6 +63,67 @@ public final class LanDiscoveryTest {
         if (filtered.size() != 1 || !"https://192.168.1.9:7691".equals(filtered.get(0))) {
             throw new AssertionError("unexpected filtered candidates: " + filtered);
         }
+
+        if (!"weq-abc".equals(LanDiscovery.serviceKey("  WeQ-ABC  "))) {
+            throw new AssertionError("serviceKey must normalize trim + lowercase");
+        }
+        if (LanDiscovery.serviceKey(null) != null || LanDiscovery.serviceKey("   ") != null) {
+            throw new AssertionError("blank serviceKey must return null");
+        }
+        String prefix = "weq-" + id.substring(0, 8);
+        if (!LanDiscovery.isPreferredServiceName(prefix, id)
+            || !LanDiscovery.isPreferredServiceName(prefix.toUpperCase(java.util.Locale.ROOT) + " (2)", id)) {
+            throw new AssertionError("target service name prefix must be prioritized case-insensitively");
+        }
+        if (LanDiscovery.isPreferredServiceName("weq-00000000", id)
+            || LanDiscovery.isPreferredServiceName(null, id)) {
+            throw new AssertionError("non-target service name must not be prioritized");
+        }
+
+        LanDiscovery.CancelToken token = new LanDiscovery.CancelToken();
+        final Object waiterLock = new Object();
+        final java.util.concurrent.CountDownLatch waiting = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch woke = new java.util.concurrent.CountDownLatch(1);
+        if (!token.attach(waiterLock)) {
+            throw new AssertionError("fresh CancelToken must accept attach");
+        }
+        Thread waiter = new Thread(() -> {
+            synchronized (waiterLock) {
+                waiting.countDown();
+                while (!token.isCancelled()) {
+                    try { waiterLock.wait(5000L); } catch (InterruptedException ignored) { break; }
+                }
+            }
+            woke.countDown();
+        });
+        waiter.start();
+        if (!waiting.await(1, java.util.concurrent.TimeUnit.SECONDS)) {
+            throw new AssertionError("waiter did not start");
+        }
+        long cancelStart = System.nanoTime();
+        token.cancel();
+        if (!woke.await(1, java.util.concurrent.TimeUnit.SECONDS)) {
+            throw new AssertionError("CancelToken.cancel() did not wake waiter");
+        }
+        long cancelElapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart);
+        if (cancelElapsedMs >= 1000L) {
+            throw new AssertionError("CancelToken wakeup too slow: " + cancelElapsedMs + "ms");
+        }
+        if (token.attach(new Object())) {
+            throw new AssertionError("cancelled token must reject subsequent attach");
+        }
+        token.detach(waiterLock);
+
+        LanDiscovery.DiscoveryResult noWifi = LanDiscovery.DiscoveryResult.empty(LanDiscovery.DiscoveryStatus.NO_WIFI);
+        if (noWifi.status != LanDiscovery.DiscoveryStatus.NO_WIFI || !noWifi.endpoints.isEmpty()) {
+            throw new AssertionError("unexpected NO_WIFI discovery result");
+        }
+        java.util.ArrayList<String> mutableEndpoints = new java.util.ArrayList<>(Collections.singletonList("https://192.168.1.9:7691"));
+        LanDiscovery.DiscoveryResult okResult = new LanDiscovery.DiscoveryResult(mutableEndpoints, LanDiscovery.DiscoveryStatus.OK);
+        mutableEndpoints.clear();
+        if (okResult.status != LanDiscovery.DiscoveryStatus.OK || okResult.endpoints.size() != 1) {
+            throw new AssertionError("DiscoveryResult must copy endpoints defensively");
+        }
         System.out.println("LanDiscoveryTest passed");
     }
 }

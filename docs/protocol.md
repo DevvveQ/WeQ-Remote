@@ -25,9 +25,9 @@ v4 保存全部入口及公共指纹。默认「自动」模式下，局域网�
 
 ### 局域网 mDNS 自动发现
 
-电脑端网络辅助进程在局域网 HTTPS 监听就绪后广播 `_weq-remote._tcp.local.`（仅发布私网 IPv4 `A` 记录与当前监听端口；网卡 IP 或端口变化时自动刷新，关闭时发送 TTL=0 goodbye）。实例名为 `weq-<id前8位>`，目标主机名为 `weq-<id前8位>.local.`，TXT 记录仅携带 `v=1` 与 `id=<sha256("weq-remote-mdns:" + fingerprint) 前16位小写十六进制>`，不暴露机器名、QQ 号、令牌或明文完整证书指纹。
+电脑端网络辅助进程在局域网 HTTPS 监听就绪后按接口分别广播 `_weq-remote._tcp.local.`（每张网卡仅发布本网卡的私网 IPv4 `A` 记录与当前监听端口，并过滤非私网查询源；网卡 IP 或端口变化时刷新并定期重广播，关闭时发送不带 cache-flush 的 TTL=0 goodbye）。实例名为 `weq-<id前8位>`，目标主机名为 `weq-<id前8位>.local.`，TXT 记录仅携带 `v=1` 与 `id=<sha256("weq-remote-mdns:" + fingerprint) 前16位小写十六进制>`，不暴露机器名、QQ 号、令牌或明文完整证书指纹。
 
-手机端按需触发短窗口（3 秒）发现，不常驻后台扫描：在自动选路模式下既有候选全部因可重试网络错误失败时，或用户在「连接方式与地址」点击「刷新并探测」时，通过 iOS `NWBrowser`＋`dnssd` 或 Android `NsdManager` 匹配目标电脑的 `id` 与 `v=1`，并仅接收 RFC 1918 私网 IPv4 与合法端口。发现结果只作候选线索，后续仍须通过既有 TLS 证书 SHA-256 指纹钉扎与 Bearer `/v1/status` 鉴权后，才写入最新 `connectionRoutes` 或接管连接；固定单条地址模式下连接失败不会借发现结果静默切走。旧电脑不发送 mDNS 时手机端无感降级。
+手机端按需触发短窗口（3 秒）发现，不常驻后台扫描：在自动选路模式下既有候选全部因可重试网络错误失败时，或用户在「连接方式与地址」点击「刷新并探测」时，通过 iOS `NWBrowser`＋`dnssd` 或 Android `NsdManager` 匹配目标电脑的 `id` 与 `v=1`，并仅接收 RFC 1918 私网 IPv4 与合法端口。iOS 检测到本地网络权限被拒（`kDNSServiceErr_PolicyDenied`）或 Android 检测到无 Wi-Fi／以太网传输时会快速返回诊断提示，不再空等 3 秒窗口。发现结果只作候选线索，后续仍须通过既有 TLS 证书 SHA-256 指纹钉扎与 Bearer `/v1/status` 鉴权后，才写入最新 `connectionRoutes` 或接管连接；固定单条地址模式下连接失败不会借发现结果静默切走。旧电脑不发送 mDNS 时手机端无感降级。
 
 手机可保存多个授权，启动时恢复上次选中的授权。旧单台凭据和入网身份沿用；首次写入时保存为列表。配对成功后才新增并选中电脑，切换会结束旧网页及业务请求。粘贴或打开已知指纹的邀请会验证并更新对应授权；无法凭指纹匹配的旧版邀请可用显式「更新连接资料」更新。清除或撤销一台电脑只移除该授权及其缓存。
 
@@ -71,7 +71,7 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 
 - 前台每 15 秒复用 `GET /v1/status`。首轮总预算 5 秒，第二轮 10 秒，之后每轮增加 5 秒，成功后重置。入网与候选入口共用预算，失败重试至少间隔 500 毫秒。第二轮开始后 5 秒提示。无网络或网页失败持续 10 秒、前台 30 秒无成功验证也独立触发。提示与探测超时保留网页和代理。
 - [共用观察脚本](../resources/web-connection-health.js)在 iOS 文档开始、Android 文档提交后注入，合并同源 fetch 网络拒绝和 WebSocket 错误／异常关闭。主动取消、正常关闭及外链失败排除。页面也可通过 `weqRemoteShell.connectionFailed?()` 补报既有失败。后台停止监听与计时，旧轮次结果丢弃。鉴权成功才判定恢复。
-- `window.weqRemoteConnection` 保存 `{state,recovery?,foreground?}`，`state` 为 `connected`、`network` 或 `connection`，`recovery` 计已提醒后恢复的次数。`foreground` 从 0 开始，仅在保留当前网页、从后台返回并成功验证电脑连接后递增；检查失败时留到下次验证成功。网页先读快照，再监听 `weq-remote-connection`，同一条 WeQ 横幅原地更新。配套网页用 `foreground` 补查消息和任务，并在现有实时连接不响应时重建订阅。旧壳省略字段，网页用可见性变化尝试恢复。[双端时间线用例](../tests/connection-health-vectors.json)覆盖检测规则。
+- `window.weqRemoteConnection` 保存 `{state,recovery?,foreground?,pinned?}`，`state` 为 `connected`、`network` 或 `connection`，`recovery` 计已提醒后恢复的次数，`pinned` 为可选布尔值表示当前处于固定单条地址模式（`state` 为 `connection` 且 `pinned === true` 时，配套网页横幅提示已固定地址不会自动切换，并引导从原生连接菜单切回自动选路；旧壳省略该字段保持兼容）。`foreground` 从 0 开始，仅在保留当前网页、从后台返回并成功验证电脑连接后递增；检查失败时留到下次验证成功。网页先读快照，再监听 `weq-remote-connection`，同一条 WeQ 横幅原地更新。配套网页用 `foreground` 补查消息和任务，并在现有实时连接不响应时重建订阅。旧壳省略字段，网页用可见性变化尝试恢复。[双端时间线用例](../tests/connection-health-vectors.json)覆盖检测规则。
 
 ### QQ 图片
 

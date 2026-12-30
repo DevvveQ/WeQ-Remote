@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -514,6 +515,19 @@ func (c *Client) RefreshRoutes(endpoint, token, pin, raw string, allowsEmbedded 
 	return string(data)
 }
 
+// validLanDirectEndpoint 严格限制为 RFC 1918 私网 IPv4 HTTPS 地址，排除 CGNAT、环回、链路本地与公网地址。
+func validLanDirectEndpoint(endpoint string) bool {
+	if !validDirectEndpoint(endpoint) {
+		return false
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	return err == nil && ip.Is4() && ip.IsPrivate()
+}
+
 // SelectDiscoveredRoutes 在自动选路模式下验证局域网 mDNS 发现的新私网 HTTPS 地址并切换活跃线路。
 // 固定模式（pinned）与缺少证书指纹/令牌的配对一律拒绝；原入口 r.entry 保持不变以兼容已挂载网页网关。
 func (c *Client) SelectDiscoveredRoutes(rawEndpoints string, timeoutMillis int64) error {
@@ -539,7 +553,7 @@ func (c *Client) SelectDiscoveredRoutes(rawEndpoints string, timeoutMillis int64
 	var candidates []string
 	seen := make(map[string]bool)
 	for _, ep := range parsed {
-		if seen[ep] || !validDirectEndpoint(ep) {
+		if seen[ep] || !validLanDirectEndpoint(ep) {
 			continue
 		}
 		seen[ep] = true

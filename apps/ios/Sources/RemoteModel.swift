@@ -69,6 +69,7 @@ final class RemoteModel: ObservableObject {
     @Published private(set) var updateDownloads: [UpdateMirror] = []
     @Published private(set) var includePrerelease = UserDefaults.standard.bool(forKey: "checkPrerelease")
     @Published var showingDetails = false
+    @Published var showingRoutes = false
     let network: EmbeddedNetwork
     private var api: RemoteAPI?
     private var credential: DeviceCredential?
@@ -99,11 +100,26 @@ final class RemoteModel: ObservableObject {
     enum RouteProbeState: Equatable {
         case checking, reachable(requestMs: Int, connectMs: Int?), inactive(String), failed(String)
     }
+    struct RouteRefreshNotice: Equatable {
+        enum Kind: Equatable { case progress, success, warning }
+        let kind: Kind
+        let message: String
+        let offersReconnect: Bool
+
+        init(_ message: String, kind: Kind = .success, offersReconnect: Bool = false) {
+            self.kind = kind
+            self.message = message
+            self.offersReconnect = offersReconnect
+        }
+    }
     @Published private(set) var routeProbes: [URL: RouteProbeState] = [:]
     @Published private(set) var probingRoutes = false
+    private var probeGeneration = 0
     @Published private(set) var switchingRoute = false
     @Published private(set) var routeSwitchError: String?
-    @Published private(set) var routeRefreshNotice: String?
+    @Published private(set) var routeRefreshNotice: RouteRefreshNotice?
+    @Published private(set) var localNetworkPermissionDenied = false
+    @Published private(set) var discoveringLan = false
     var activeEndpoint: URL? { api?.endpoint }
     var preferredEndpoint: URL? { selectedComputer?.validPreferredEndpoint }
     var reportedEndpoints: [URL] { selectedComputer?.reportedEndpoints ?? [] }
@@ -226,7 +242,12 @@ final class RemoteModel: ObservableObject {
 
     private func publishConnectionHealth() {
         guard webReady else { return }
-        webSession?.updateConnectionHealth(warning: health.warning, recovery: connectionRecovery, foreground: foregroundRevision)
+        webSession?.updateConnectionHealth(
+            warning: health.warning,
+            recovery: connectionRecovery,
+            foreground: foregroundRevision,
+            pinned: preferredEndpoint != nil
+        )
     }
 
     var connectionCheckInterval: TimeInterval { health.checkInterval }
@@ -329,11 +350,12 @@ final class RemoteModel: ObservableObject {
     func probeRoute(_ url: URL) async {
         guard let saved = selectedComputer, availableEndpoints.contains(url) else { return }
         let savedID = saved.id
+        let currentGen = probeGeneration
         routeProbes[url] = .checking
         let result = await probeSingleRoute(url, token: saved.token, pin: saved.routeFingerprint ?? saved.fingerprint, enrollment: saved.enrollmentState)
-        guard selectedComputer?.id == savedID else { return }
+        guard probeGeneration == currentGen, selectedComputer?.id == savedID else { return }
         if let catalog = result.routes, refreshConnectionRoutes(catalog, active: url, token: saved.token) {
-            routeRefreshNotice = "已从电脑同步最新地址列表"
+            routeRefreshNotice = RouteRefreshNotice("已从电脑同步最新地址列表", offersReconnect: preferredEndpoint == nil && !connected)
         }
         if availableEndpoints.contains(url) {
             routeProbes[url] = result.state
@@ -341,10 +363,13 @@ final class RemoteModel: ObservableObject {
     }
 
     func probeAllRoutes() async {
-        guard let saved = selectedComputer, !probingRoutes else { return }
+        guard let saved = selectedComputer, !probingRoutes, !switchingRoute, !pairingInProgress else { return }
         let list = availableEndpoints
         guard !list.isEmpty else { return }
+        probeGeneration += 1
+        let currentGen = probeGeneration
         probingRoutes = true
+        localNetworkPermissionDenied = false
         routeRefreshNotice = nil
         routeSwitchError = nil
         routeProbes = Dictionary(uniqueKeysWithValues: list.map { ($0, .checking) })
@@ -354,9 +379,15 @@ final class RemoteModel: ObservableObject {
         let manualSet = Set(saved.validManualEndpoints)
         let allowsEmbed = saved.canUseEmbedded
 
-        let discoveryTask: Task<[URL], Never>? = (!testMode && pin != nil)
+        let discoveryTask: Task<LanDiscoveryResult, Never>? = (!testMode && pin != nil)
             ? Task { await LanDiscoveryBrowser.discover(fingerprint: pin!, timeout: LanDiscovery.defaultTimeout) }
             : nil
+        defer {
+            discoveryTask?.cancel()
+            if probeGeneration == currentGen && selectedComputer?.id == saved.id {
+                probingRoutes = false
+            }
+        }
 
         let initialResults = await withTaskGroup(of: (URL, RouteProbeState, RemoteConnectionRoutes?).self, returning: [(URL, RouteProbeState, RemoteConnectionRoutes?)].self) { group in
             for url in list {
@@ -366,9 +397,16 @@ final class RemoteModel: ObservableObject {
                 }
             }
             var collected: [(URL, RouteProbeState, RemoteConnectionRoutes?)] = []
-            for await item in group { collected.append(item) }
+            for await item in group {
+                collected.append(item)
+                if probeGeneration == currentGen && selectedComputer?.id == saved.id && availableEndpoints.contains(item.0) {
+                    routeProbes[item.0] = item.1
+                }
+            }
             return collected
         }
+
+        guard probeGeneration == currentGen, selectedComputer?.id == saved.id else { return }
 
         var mergedStates: [URL: RouteProbeState] = [:]
         var bestCatalog: RemoteConnectionRoutes?
@@ -381,9 +419,13 @@ final class RemoteModel: ObservableObject {
             }
         }
 
-        let discovered = await discoveryTask?.value ?? []
-        let discoveredNewSet = Set(LanDiscovery.filterNewCandidates(discovered, excluding: list))
-        var extraCandidates: [URL] = Array(discoveredNewSet)
+        let discovery = await discoveryTask?.value ?? .empty
+        guard probeGeneration == currentGen, selectedComputer?.id == saved.id else { return }
+        localNetworkPermissionDenied = discovery.permissionDenied
+
+        let discoveredNew = LanDiscovery.filterNewCandidates(discovery.urls, excluding: list)
+        let discoveredNewSet = Set(discoveredNew)
+        var extraCandidates = discoveredNew
         if let bestCatalog, let bestSource,
            let preview = bestCatalog.updatedEndpoints(
             active: bestSource,
@@ -398,6 +440,10 @@ final class RemoteModel: ObservableObject {
 
         var discoveredVerified = false
         if !extraCandidates.isEmpty {
+            routeRefreshNotice = RouteRefreshNotice(
+                discoveredNew.isEmpty ? "电脑上报了新地址，正在验证…" : "发现局域网新地址，正在验证…",
+                kind: .progress
+            )
             let extraResults = await withTaskGroup(of: (URL, RouteProbeState, RemoteConnectionRoutes?).self, returning: [(URL, RouteProbeState, RemoteConnectionRoutes?)].self) { group in
                 for url in extraCandidates {
                     group.addTask { @MainActor in
@@ -406,7 +452,12 @@ final class RemoteModel: ObservableObject {
                     }
                 }
                 var collected: [(URL, RouteProbeState, RemoteConnectionRoutes?)] = []
-                for await item in group { collected.append(item) }
+                for await item in group {
+                    collected.append(item)
+                    if probeGeneration == currentGen && selectedComputer?.id == saved.id && availableEndpoints.contains(item.0) {
+                        routeProbes[item.0] = item.1
+                    }
+                }
                 return collected
             }
             for (url, state, routes) in extraResults {
@@ -421,7 +472,7 @@ final class RemoteModel: ObservableObject {
             }
         }
 
-        if selectedComputer?.id == saved.id {
+        if probeGeneration == currentGen && selectedComputer?.id == saved.id {
             var catalogChanged = false
             if let bestCatalog, let bestSource {
                 catalogChanged = refreshConnectionRoutes(bestCatalog, active: bestSource, token: token)
@@ -432,15 +483,29 @@ final class RemoteModel: ObservableObject {
                 merged[url] = state
             }
             routeProbes = merged
+            let anyReachable = merged.values.contains {
+                if case .reachable = $0 { return true }
+                return false
+            }
+            let offersAutoReconnect = preferredEndpoint == nil && (!connected || discoveredVerified)
             if discoveredVerified && catalogChanged {
-                routeRefreshNotice = "已在局域网发现电脑新地址并同步列表"
+                routeRefreshNotice = RouteRefreshNotice("已在局域网发现电脑新地址并同步列表", offersReconnect: offersAutoReconnect)
             } else if discoveredVerified {
-                routeRefreshNotice = "已在局域网发现并验证电脑地址"
+                routeRefreshNotice = RouteRefreshNotice("已在局域网发现并验证电脑地址", offersReconnect: offersAutoReconnect)
             } else if catalogChanged {
-                routeRefreshNotice = "已从电脑同步最新地址列表"
+                routeRefreshNotice = RouteRefreshNotice("已从电脑同步最新地址列表", offersReconnect: preferredEndpoint == nil && !connected && anyReachable)
+            } else if !anyReachable {
+                if localNetworkPermissionDenied {
+                    routeRefreshNotice = nil
+                } else {
+                    routeRefreshNotice = RouteRefreshNotice("未探测到可用地址，请确认电脑上的 WeQ 在线且与手机在同一局域网，或手动添加地址。", kind: .warning)
+                }
+            } else if preferredEndpoint == nil && !connected {
+                routeRefreshNotice = RouteRefreshNotice("已探测到可用地址", offersReconnect: true)
+            } else {
+                routeRefreshNotice = nil
             }
         }
-        probingRoutes = false
     }
 
     private func discoverAndSelectConnection(
@@ -452,8 +517,20 @@ final class RemoteModel: ObservableObject {
               let pin = saved.routeFingerprint ?? saved.fingerprint else {
             return nil
         }
-        let discovered = await LanDiscoveryBrowser.discover(fingerprint: pin, timeout: LanDiscovery.defaultTimeout)
-        let fresh = LanDiscovery.filterNewCandidates(discovered, excluding: tried)
+        let showDiscoveryStage = !webReady
+        if showDiscoveryStage {
+            discoveringLan = true
+            message = "正在局域网查找电脑…"
+            computerAddress = nil
+        }
+        defer {
+            if showDiscoveryStage {
+                discoveringLan = false
+            }
+        }
+        let discovery = await LanDiscoveryBrowser.discover(fingerprint: pin, timeout: LanDiscovery.defaultTimeout)
+        localNetworkPermissionDenied = discovery.permissionDenied
+        let fresh = LanDiscovery.filterNewCandidates(discovery.urls, excluding: tried)
         guard !fresh.isEmpty else { return nil }
         do {
             return try await selectConnection(fresh, pin: pin, probe: .status, token: saved.token, timeout: timeout)
@@ -465,7 +542,7 @@ final class RemoteModel: ObservableObject {
     }
 
     func addManualEndpoint(_ raw: String) -> String? {
-        guard !pairingInProgress, !switchingRoute, let saved = selectedComputer else {
+        guard !pairingInProgress, !switchingRoute, !probingRoutes, let saved = selectedComputer else {
             return "当前状态暂时无法添加地址。"
         }
         let url: URL
@@ -487,7 +564,7 @@ final class RemoteModel: ObservableObject {
         do {
             try saveComputer(updated)
             routeSwitchError = nil
-        routeRefreshNotice = nil
+            routeRefreshNotice = nil
             endpoints = updated.availableEndpoints
             if routeFingerprint == nil {
                 routeFingerprint = updated.routeFingerprint ?? updated.fingerprint
@@ -500,41 +577,46 @@ final class RemoteModel: ObservableObject {
     }
 
     func removeManualEndpoint(_ url: URL) async {
-        guard !pairingInProgress, !switchingRoute, let saved = selectedComputer else { return }
+        guard !pairingInProgress, !switchingRoute, !probingRoutes, let saved = selectedComputer else { return }
         guard saved.validManualEndpoints.contains(url) else { return }
         let wasPreferred = saved.preferredEndpoint == url
+        let wasActiveInAuto = !wasPreferred && saved.validPreferredEndpoint == nil && activeEndpoint == url && webSession != nil
         let updated = saved.removingManualEndpoint(url)
         do {
             try saveComputer(updated)
             routeSwitchError = nil
-        routeRefreshNotice = nil
+            routeRefreshNotice = nil
             endpoints = updated.availableEndpoints
             routeProbes.removeValue(forKey: url)
         } catch {
             routeSwitchError = "无法移除手动地址。"
             return
         }
-        if wasPreferred {
-            await selectRoutePreference(nil)
+        if wasPreferred || wasActiveInAuto {
+            await selectRoutePreference(nil, resetPreviousOnFailure: true)
         }
     }
 
-    func selectRoutePreference(_ target: URL?) async {
+    func selectRoutePreference(_ target: URL?, resetPreviousOnFailure: Bool = false) async {
         guard !pairingInProgress, !switchingRoute, var saved = selectedComputer else { return }
         if let target, !((PairingInvitation.isDirectEndpoint(target) && saved.hasFingerprint) || (PairingInvitation.isTailnetEndpoint(target) && saved.canUseEmbedded)) {
             routeSwitchError = "目标地址无效或当前配对不允许该连接方式。"
             return
         }
+        let hadPinned = saved.validPreferredEndpoint != nil
         saved.preferredEndpoint = target
         do {
             try saveComputer(saved)
             routeSwitchError = nil
-        routeRefreshNotice = nil
+            routeRefreshNotice = nil
+            publishConnectionHealth()
         } catch {
             routeSwitchError = "无法保存连接方式偏好。"
             return
         }
         guard webSession != nil else {
+            showingDetails = false
+            showingRoutes = false
             await connectFromHome()
             return
         }
@@ -576,7 +658,7 @@ final class RemoteModel: ObservableObject {
             connected = true
             reconnectPaused = false
             routeSwitchError = nil
-        routeRefreshNotice = nil
+            routeRefreshNotice = nil
             failure = nil
             latency = selection.latencyMillis
             checkedAt = Date()
@@ -588,13 +670,19 @@ final class RemoteModel: ObservableObject {
             scheduleConnectionWarning()
         } catch {
             guard generation == revision, selectedComputer?.id == saved.id else { return }
-            if target != nil {
+            if target != nil || hadPinned || resetPreviousOnFailure {
                 api?.session.invalidateAndCancel()
                 api = nil
             }
             connected = false
-            routeSwitchError = target.map { "已固定连接 \($0.absoluteString)，但当前无法访问。可切回自动选路或选择其他地址。" }
-                ?? error.localizedDescription
+            if let target {
+                let missing = selectedComputer?.availableEndpoints.contains(target) == false
+                routeSwitchError = missing
+                    ? "已固定的地址 \(target.absoluteString) 已不在电脑当前地址列表中，可切回自动选路或选择其他地址。"
+                    : "已固定连接 \(target.absoluteString)，但当前无法访问。可切回自动选路或选择其他地址。"
+            } else {
+                routeSwitchError = error.localizedDescription
+            }
             health.checkFailed()
             publishConnectionHealth()
             scheduleConnectionWarning()
@@ -1410,14 +1498,22 @@ final class RemoteModel: ObservableObject {
                 if let endpoints, let currentSaved = selectedComputer, currentSaved.validPreferredEndpoint == nil, remoteRouteCanRetry(routeError) {
                     do {
                         let replacement: RemoteSelection
-                        do {
-                            replacement = try await selectConnection(endpoints, pin: routeFingerprint, probe: .status, token: credential.token)
-                        } catch {
-                            if remoteRouteCanRetry(error),
-                               let discovered = try await discoverAndSelectConnection(for: currentSaved, excluding: endpoints) {
-                                replacement = discovered
-                            } else {
+                        if endpoints.allSatisfy({ $0 == api.endpoint }) {
+                            // 单入口刚刚已经失败，跳过对同一地址的重复 12s 探测，直接尝试局域网 mDNS 发现。
+                            guard let discovered = try await discoverAndSelectConnection(for: currentSaved, excluding: endpoints) else {
                                 throw error
+                            }
+                            replacement = discovered
+                        } else {
+                            do {
+                                replacement = try await selectConnection(endpoints, pin: routeFingerprint, probe: .status, token: credential.token)
+                            } catch {
+                                if remoteRouteCanRetry(error),
+                                   let discovered = try await discoverAndSelectConnection(for: currentSaved, excluding: endpoints) {
+                                    replacement = discovered
+                                } else {
+                                    throw error
+                                }
                             }
                         }
                         var adopted = false
@@ -1474,7 +1570,7 @@ final class RemoteModel: ObservableObject {
                 // 旧候选（如黑洞 IP）耗尽原超时后，为自动选路额外提供独立的短窗口 mDNS 找回预算。
                 if recover, pinned == nil, let currentSaved = selectedComputer, remoteRouteCanRetry(error),
                    generation == revision, epoch == healthEpoch, !Task.isCancelled,
-                   let discovered = try await withRemoteTimeout(max(timeout, 6), discard: { (selection: RemoteSelection?) in
+                   let discovered = try await withRemoteTimeout(max(timeout, 8), discard: { (selection: RemoteSelection?) in
                        selection?.api.session.invalidateAndCancel()
                    }, operation: { [self] in
                        try await discoverAndSelectConnection(for: currentSaved, excluding: endpoints ?? [api.endpoint], timeout: 5)
@@ -1540,7 +1636,10 @@ final class RemoteModel: ObservableObject {
         } else if case RemoteError.certificate = error {
             failure = .init(kind: .verification, detail: error.localizedDescription)
         } else if remoteRouteCanRetry(error) {
-            failure = .init(kind: .connection, detail: "请确认电脑上的 WeQ 正在运行，且手机能访问电脑。")
+            let detail = localNetworkPermissionDenied
+                ? "未开启本地网络权限，无法在局域网自动发现或连接电脑。请在系统设置中允许 WeQ Remote 访问本地网络。"
+                : "请确认电脑上的 WeQ 正在运行，且手机能访问电脑。"
+            failure = .init(kind: .connection, detail: detail)
         } else {
             failure = .init(kind: .verification, detail: error.localizedDescription)
         }
@@ -1579,11 +1678,14 @@ final class RemoteModel: ObservableObject {
         webDownload = nil
         webDevelopmentProgress = nil
         unversionedComputerWeb = false
+        probeGeneration += 1
         routeProbes.removeAll()
         probingRoutes = false
         switchingRoute = false
         routeSwitchError = nil
         routeRefreshNotice = nil
+        localNetworkPermissionDenied = false
+        discoveringLan = false
         reconnectPaused = true
         for session in probingSessions.values { session.invalidateAndCancel() }
         probingSessions.removeAll()

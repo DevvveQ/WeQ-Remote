@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
   <key>NSCameraUsageDescription</key><string>扫描电脑配对二维码及进行视频通话。</string>
   <key>NSMicrophoneUsageDescription</key><string>录制语音消息及进行语音、视频通话。</string>
-  <key>NSLocalNetworkUsageDescription</key><string>连接局域网中已配对的 WeQ 电脑。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>自动发现并连接局域网中已配对的 WeQ 电脑。</string>
   <key>NSBonjourServices</key><array>
     <string>_weq-remote._tcp</string>
   </array>

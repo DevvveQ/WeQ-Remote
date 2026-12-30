@@ -411,8 +411,11 @@ final class WebFeatures extends WebChromeClient {
         if (!menuObserver.isEmpty()) view.evaluateJavascript(menuObserver + "\n(function(ready){weqRemoteLinks.menuReady(" + revision + ",ready);});", null);
     }
     void connectionState(String state, int recovery, int foreground) {
+        connectionState(state, recovery, foreground, false);
+    }
+    void connectionState(String state, int recovery, int foreground, boolean pinned) {
         if (closed) return;
-        view.evaluateJavascript("window.weqRemoteConnection={state:" + org.json.JSONObject.quote(state) + ",recovery:" + recovery + ",foreground:" + foreground + "};window.dispatchEvent(new Event('weq-remote-connection'));", null);
+        view.evaluateJavascript("window.weqRemoteConnection={state:" + org.json.JSONObject.quote(state) + ",recovery:" + recovery + ",foreground:" + foreground + ",pinned:" + pinned + "};window.dispatchEvent(new Event('weq-remote-connection'));", null);
     }
     @Override public boolean onShowFileChooser(WebView web, ValueCallback<Uri[]> callback, FileChooserParams params) {
         cancelChooser();

@@ -70,15 +70,20 @@ public final class MainActivity extends Activity {
     private StatusWait awaitingNetwork;
     private volatile int generation;
     private volatile Future<?> closing;
-    private boolean enabled, online, busy, paired, visible;
-    private boolean pairingInProgress, approvalInFlight;
+    private boolean enabled, online, busy, paired;
+    private volatile boolean visible;
+    private volatile boolean pairingInProgress;
+    private boolean approvalInFlight;
     private String loginURL, endpoint, activeEndpoint, preferredEndpoint, token, claimID;
     private String fingerprint;
     private String connectionRoutes;
     private String routeSwitchError;
     private String routeRefreshNotice;
-    private boolean switchingRoute, probingRoutes, decodingPhoto;
-    private int photoDecodeGeneration;
+    private boolean routeRefreshNoticeWarning;
+    private boolean switchingRoute, probingRoutes, decodingPhoto, lanDiscovering;
+    private int photoDecodeGeneration, probeGeneration;
+    private volatile LanDiscovery.CancelToken routeDiscoveryCancel = new LanDiscovery.CancelToken();
+    private volatile LanDiscovery.CancelToken probeDiscoveryCancel = new LanDiscovery.CancelToken();
     private final java.util.Map<String, RouteProbeEntry> routeProbes = new java.util.HashMap<>();
     private final java.util.Set<String> probingEndpoints = new java.util.HashSet<>();
     private Runnable refreshRoutesDialog;
@@ -124,13 +129,14 @@ public final class MainActivity extends Activity {
     private LocalCacheSettings localCacheSettings;
     TextView networkState, computerState, detail, error, codeView, statusPill;
     private TextView scanLabel, albumLabel;
-    private HomeFailure failure;
+    private volatile HomeFailure failure;
     private String appVersion = "";
     private ConnectionHealth health = new ConnectionHealth();
     private String connectionRoute = "未选择";
     private android.net.ConnectivityManager connectivity;
     private android.net.ConnectivityManager.NetworkCallback pathMonitor;
-    private int healthEpoch, connectionRecovery, foregroundRevision;
+    private volatile int healthEpoch;
+    private int connectionRecovery, foregroundRevision;
     private boolean foregroundPending;
     private boolean eventCheckPending;
     private long lastEventCheck = -5000;
@@ -150,7 +156,7 @@ public final class MainActivity extends Activity {
     private boolean checkingUpdates;
     EditText invitation;
     Button pairButton, verifyButton, retryButton;
-    private Button cachedWebButton, cancelAddButton, loginTailscaleButton, useAutoRouteButton;
+    private Button cachedWebButton, cancelAddButton, loginTailscaleButton, useAutoRouteButton, openRoutesButton;
     android.view.View scanButton, albumButton;
     private LinearLayout pairSection;
     private android.widget.ProgressBar progress;
@@ -171,7 +177,7 @@ public final class MainActivity extends Activity {
     private boolean webLoaded;
     private boolean reloadingWebRelease;
     private String webStartupURL;
-    private WebGateway webGateway;
+    private volatile WebGateway webGateway;
     private String webLoadingStage = "正在准备网页连接";
     private String webStartupProblem;
     private final Runnable webStartupTimeout = () -> {
@@ -286,7 +292,7 @@ public final class MainActivity extends Activity {
     }
 
     private void publishConnectionHealth() {
-        if (webLoaded && webFeatures != null) webFeatures.connectionState(health.state(), connectionRecovery, foregroundRevision);
+        if (webLoaded && webFeatures != null) webFeatures.connectionState(health.state(), connectionRecovery, foregroundRevision, preferredEndpoint != null);
     }
 
     void receiveConnectionFailure(android.webkit.WebView page) {
@@ -376,6 +382,8 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         visible = false;
         healthEpoch++;
+        cancelRouteDiscovery();
+        cancelProbeDiscovery();
         if (webLoaded && !reconnectPaused) foregroundPending = true;
         main.removeCallbacks(eventCheck); eventCheckPending = false;
         health.suspend();
@@ -589,6 +597,11 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams autoRouteParams = new LinearLayout.LayoutParams(-2, -2);
         autoRouteParams.topMargin = dp(8);
         heroColumn.addView(useAutoRouteButton, autoRouteParams);
+        openRoutesButton = button("连接方式与地址", this::showRoutesDialog);
+        openRoutesButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams openRoutesParams = new LinearLayout.LayoutParams(-2, -2);
+        openRoutesParams.topMargin = dp(8);
+        heroColumn.addView(openRoutesButton, openRoutesParams);
 
         LinearLayout dock = new LinearLayout(this);
         dock.setOrientation(LinearLayout.VERTICAL);
@@ -742,6 +755,7 @@ public final class MainActivity extends Activity {
             cancelAddButton.setTextColor(accentColor);
             loginTailscaleButton.setTextColor(accentColor);
             useAutoRouteButton.setTextColor(accentColor);
+            openRoutesButton.setTextColor(accentColor);
             ((GradientDrawable) statusDot.getBackground()).setColor(statusText().equals("连接中") || claimID != null ? accentColor : idleDotColor);
         };
         repaintHomeTheme.run();
@@ -860,6 +874,7 @@ public final class MainActivity extends Activity {
         verifyButton.setEnabled(!busy);
         loginTailscaleButton.setVisibility(loginURL != null && !webLoaded && !hasWebFailure() ? View.VISIBLE : View.GONE);
         useAutoRouteButton.setVisibility(failure != null && !addingComputer && preferredEndpoint != null && !webLoaded && !hasWebFailure() ? View.VISIBLE : View.GONE);
+        openRoutesButton.setVisibility(failure != null && failure.kind == FailureKind.CONNECTION && !addingComputer && rememberedComputer && preferredEndpoint == null && !webLoaded && !hasWebFailure() ? View.VISIBLE : View.GONE);
         boolean measured = loading && webView != null && !webLoaded && webDownload != null && webDownload.showsRing();
         boolean development = loading && !webLoaded && webDevelopmentProgress != null && webDownload == null;
         downloadRing.update(measured ? webDownload : null);
@@ -889,7 +904,7 @@ public final class MainActivity extends Activity {
 
     private boolean isConnecting() { return busy || claimID != null || ((paired || webGateway != null) && !webLoaded && !hasWebFailure()); }
 
-    private boolean hasWebFailure() { return failure != null && failure.kind.retriesWeb(); }
+    private boolean hasWebFailure() { HomeFailure current = failure; return current != null && current.kind.retriesWeb(); }
     private boolean canReloadFailedWeb() { return hasWebFailure() && webView != null; }
 
     private void retryComputer() {
@@ -929,8 +944,8 @@ public final class MainActivity extends Activity {
 
     private String heroTitle() {
         if (claimID != null) return "等待电脑确认";
-        if (!webLoaded && !hasWebFailure() && (paired || webGateway != null)) return webLoadingStage;
-        if (busy) return paired ? "正在验证电脑授权" : "正在连接电脑";
+        if (!webLoaded && !hasWebFailure() && webGateway != null) return webLoadingStage;
+        if (busy) return lanDiscovering ? "正在局域网查找电脑…" : paired ? "正在验证电脑授权" : "正在连接电脑";
         if (failure != null) return failure.kind.title;
         if (addingComputer) return "添加电脑";
         if (rememberedComputer) return ConnectionStore.label(savedComputers.current());
@@ -939,13 +954,13 @@ public final class MainActivity extends Activity {
 
     private String heroDetail() {
         if (claimID != null) return "在电脑上核对校验码，并允许这台手机访问";
-        if (!webLoaded && !hasWebFailure() && (paired || webGateway != null)) {
+        if (!webLoaded && !hasWebFailure() && webGateway != null) {
             String note = unversionedComputerWeb && !hasCachedWeb ? "\n电脑未提供离线包（开发版或旧版），首次资源较多" : "";
             if (webDownload != null) return webDownload.detail() + note;
             if (webDevelopmentProgress != null) return webDevelopmentProgress.detail() + note;
             return computerHost("页面准备好后自动进入") + note;
         }
-        if (busy) return computerHost("正在准备与电脑的连接");
+        if (busy) return lanDiscovering ? "正在扫描局域网中已配对的电脑" : computerHost("正在准备与电脑的连接");
         if (failure != null) return computerHost("");
         if (!addingComputer && rememberedComputer) {
             JSONObject computer = savedComputers.current();
@@ -1165,37 +1180,61 @@ public final class MainActivity extends Activity {
             java.util.List<String> manual = ConnectionStore.manualEndpoints(latest);
             Button probeButton = dialog.getButton(android.app.AlertDialog.BUTTON_NEUTRAL);
             if (probeButton != null) {
-                probeButton.setEnabled(!probingRoutes);
+                probeButton.setEnabled(!probingRoutes && !switchingRoute && !pairingInProgress);
                 probeButton.setText(probingRoutes ? "刷新中…" : "刷新并探测");
             }
             Button addButton = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
             if (addButton != null) {
-                addButton.setEnabled(!switchingRoute && !pairingInProgress && manual.size() < ConnectionStore.MAX_MANUAL_ENDPOINTS);
+                addButton.setEnabled(!probingRoutes && !switchingRoute && !pairingInProgress && manual.size() < ConnectionStore.MAX_MANUAL_ENDPOINTS);
             }
             content.removeAllViews();
             String hintText = routeSwitchError != null ? routeSwitchError
-                : switchingRoute ? "正在切换连接…"
+                : switchingRoute ? (lanDiscovering ? "正在局域网查找电脑…" : "正在切换连接…")
                 : routeRefreshNotice != null ? routeRefreshNotice
-                : "默认自动并发探测。点「刷新并探测」可同步电脑最新地址并扫描局域网新地址；手动固定某条地址后不会自动回退。";
+                : "默认自动并发探测。点「刷新并探测」可同步电脑最新地址并扫描局域网新地址；点击单条地址将固定连接，不自动回退；仅重连请点「自动」。";
             TextView hint = text(hintText, 13);
             hint.setTextColor(routeSwitchError != null ? Color.rgb(198, 40, 40)
-                : routeRefreshNotice != null ? Color.rgb(21, 128, 61) : Color.GRAY);
+                : switchingRoute ? Color.GRAY
+                : routeRefreshNotice != null ? (routeRefreshNoticeWarning ? Color.rgb(198, 40, 40) : Color.rgb(21, 128, 61))
+                : Color.GRAY);
             LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(-1, -2);
             hintParams.bottomMargin = dp(8);
             content.addView(hint, hintParams);
+
+            java.util.List<String> list = new java.util.ArrayList<>(ConnectionStore.availableEndpoints(latest));
+            if (preferredEndpoint != null && !list.contains(preferredEndpoint)) list.add(preferredEndpoint);
+            boolean hasReachableProbe = false;
+            for (String candidate : list) {
+                RouteProbeEntry probe = routeProbes.get(candidate);
+                if (probe != null && probe.ok) { hasReachableProbe = true; break; }
+            }
+            if (preferredEndpoint == null && (!online || node == null) && hasReachableProbe && !probingRoutes && !switchingRoute && !pairingInProgress) {
+                Button reconnectNow = button("立即重连（自动选路）", () -> {
+                    if (webGateway == null) dialog.dismiss();
+                    selectRoutePreference(null, webGateway != null);
+                });
+                reconnectNow.setTextColor(accentColor);
+                LinearLayout.LayoutParams reconnectParams = new LinearLayout.LayoutParams(-1, -2);
+                reconnectParams.bottomMargin = dp(6);
+                content.addView(reconnectNow, reconnectParams);
+            }
 
             Button autoBtn = routeChoiceButton(
                 (preferredEndpoint == null ? "● " : "○ ") + "自动（并发探测，推荐）",
                 !switchingRoute && !pairingInProgress,
                 () -> {
-                    if (preferredEndpoint == null && node != null) return;
                     if (webGateway == null) dialog.dismiss();
                     selectRoutePreference(null, webGateway != null);
                 });
             content.addView(autoBtn, new LinearLayout.LayoutParams(-1, -2));
 
-            java.util.List<String> list = new java.util.ArrayList<>(ConnectionStore.availableEndpoints(latest));
-            if (preferredEndpoint != null && !list.contains(preferredEndpoint)) list.add(preferredEndpoint);
+            TextView pinHint = text("点击下方单条地址将固定连接，不自动回退；仅重连请点上方「自动」", 12);
+            pinHint.setTextColor(Color.GRAY);
+            LinearLayout.LayoutParams pinHintParams = new LinearLayout.LayoutParams(-1, -2);
+            pinHintParams.topMargin = dp(8);
+            pinHintParams.bottomMargin = dp(4);
+            content.addView(pinHint, pinHintParams);
+
             String live = displayedEndpoint();
             for (String candidate : list) {
                 boolean selected = candidate.equals(preferredEndpoint);
@@ -1233,7 +1272,7 @@ public final class MainActivity extends Activity {
                     remove.setMinimumWidth(0);
                     remove.setPadding(dp(10), 0, dp(10), 0);
                     remove.setTextColor(Color.rgb(198, 40, 40));
-                    remove.setEnabled(!switchingRoute && !pairingInProgress);
+                    remove.setEnabled(!probingRoutes && !switchingRoute && !pairingInProgress);
                     remove.setOnClickListener(v -> removeManualEndpoint(candidate));
                     LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(-2, dp(48));
                     removeParams.leftMargin = dp(4);
@@ -1249,6 +1288,7 @@ public final class MainActivity extends Activity {
             if (refreshRoutesDialog == paint) {
                 refreshRoutesDialog = null;
                 routeRefreshNotice = null;
+                routeRefreshNoticeWarning = false;
             }
         });
         dialog.setOnShowListener(d -> {
@@ -1262,7 +1302,7 @@ public final class MainActivity extends Activity {
     }
     private void showAddRouteDialog() {
         JSONObject current = savedComputers.current();
-        if (current == null || switchingRoute || pairingInProgress) return;
+        if (current == null || probingRoutes || switchingRoute || pairingInProgress) return;
         boolean hasPin = ConnectionStore.hasFingerprint(current);
         boolean canEmbed = ConnectionStore.allowsEmbedded(current);
         LinearLayout content = new LinearLayout(this);
@@ -1332,7 +1372,7 @@ public final class MainActivity extends Activity {
     }
     private String addManualEndpoint(String raw) {
         JSONObject current = savedComputers.current();
-        if (current == null || pairingInProgress || switchingRoute) return "当前状态暂时无法添加地址。";
+        if (current == null || probingRoutes || pairingInProgress || switchingRoute) return "当前状态暂时无法添加地址。";
         final String normalized;
         try {
             normalized = Invitation.normalizeManualEndpoint(raw, ConnectionStore.hasFingerprint(current), ConnectionStore.allowsEmbedded(current));
@@ -1349,6 +1389,8 @@ public final class MainActivity extends Activity {
             JSONObject updated = ConnectionStore.addManualEndpoint(current, normalized);
             saveComputers(savedComputers.save(updated, false));
             routeSwitchError = null;
+            routeRefreshNotice = null;
+            routeRefreshNoticeWarning = false;
             syncManualEndpointsToLiveClient(node, ConnectionStore.manualEndpoints(updated), ConnectionStore.allowsEmbedded(updated));
             if (refreshRoutesDialog != null) refreshRoutesDialog.run();
             probeSingleEndpoint(normalized);
@@ -1359,19 +1401,22 @@ public final class MainActivity extends Activity {
     }
     private void removeManualEndpoint(String target) {
         JSONObject current = savedComputers.current();
-        if (current == null || pairingInProgress || switchingRoute) return;
+        if (current == null || probingRoutes || pairingInProgress || switchingRoute) return;
         if (!ConnectionStore.manualEndpoints(current).contains(target)) return;
         boolean wasPreferred = target.equals(preferredEndpoint);
+        boolean wasActive = node != null && target.equals(displayedEndpoint());
         try {
             JSONObject updated = ConnectionStore.removeManualEndpoint(current, target);
             saveComputers(savedComputers.save(updated, false));
             routeProbes.remove(target);
             probingEndpoints.remove(target);
             routeSwitchError = null;
+            routeRefreshNotice = null;
+            routeRefreshNoticeWarning = false;
             if (wasPreferred) preferredEndpoint = null;
             syncManualEndpointsToLiveClient(node, ConnectionStore.manualEndpoints(updated), ConnectionStore.allowsEmbedded(updated));
             if (refreshRoutesDialog != null) refreshRoutesDialog.run();
-            if (wasPreferred) {
+            if (wasPreferred || (wasActive && preferredEndpoint == null)) {
                 selectRoutePreference(null, webGateway != null, true);
             }
         } catch (Exception e) {
@@ -1425,6 +1470,7 @@ public final class MainActivity extends Activity {
                 }
                 if (finalCatalog != null && applyProbedCatalog(finalCatalog, finalRawCatalog, credential, pin, useEmbedded)) {
                     routeRefreshNotice = "已从电脑同步最新地址列表";
+                    routeRefreshNoticeWarning = false;
                 }
                 JSONObject latest = savedComputers.current();
                 if (latest == null) return;
@@ -1472,17 +1518,44 @@ public final class MainActivity extends Activity {
         if (message == null) return true;
         return !message.contains("设备未授权") && !message.contains("不兼容");
     }
-    private boolean tryDiscoverAndSelect(Client client, String pin, java.util.Collection<String> triedEndpoints, long timeoutMillis) throws Exception {
-        if (client == null || pin == null || pin.isEmpty()) return false;
-        java.util.List<String> discovered = AndroidLanDiscovery.discover(getApplicationContext(), pin, LanDiscovery.DEFAULT_TIMEOUT_MS);
-        java.util.List<String> candidates = LanDiscovery.filterNewCandidates(discovered, triedEndpoints);
-        if (candidates.isEmpty()) return false;
+    private void cancelRouteDiscovery() {
+        LanDiscovery.CancelToken previous = routeDiscoveryCancel;
+        routeDiscoveryCancel = new LanDiscovery.CancelToken();
+        if (previous != null) previous.cancel();
+    }
+    private void cancelProbeDiscovery() {
+        LanDiscovery.CancelToken previous = probeDiscoveryCancel;
+        probeDiscoveryCancel = new LanDiscovery.CancelToken();
+        if (previous != null) previous.cancel();
+    }
+    private boolean tryDiscoverAndSelect(Client client, String pin, java.util.Collection<String> triedEndpoints, long timeoutMillis, LanDiscovery.CancelToken cancelToken) throws Exception {
+        if (client == null || pin == null || pin.isEmpty() || (cancelToken != null && cancelToken.isCancelled())) return false;
+        main.post(() -> {
+            if (cancelToken != null && cancelToken.isCancelled()) return;
+            lanDiscovering = true;
+            render();
+            if (refreshRoutesDialog != null) refreshRoutesDialog.run();
+        });
         try {
-            client.selectDiscoveredRoutes(new org.json.JSONArray(candidates).toString(), timeoutMillis);
-            return true;
-        } catch (Exception e) {
-            if (!isNonFatalRouteError(e)) throw e;
-            return false;
+            LanDiscovery.DiscoveryResult result = AndroidLanDiscovery.discover(getApplicationContext(), pin, LanDiscovery.DEFAULT_TIMEOUT_MS, cancelToken);
+            if (cancelToken != null && cancelToken.isCancelled()) return false;
+            java.util.List<String> candidates = LanDiscovery.filterNewCandidates(result.endpoints, triedEndpoints);
+            if (candidates.isEmpty()) return false;
+            try {
+                client.selectDiscoveredRoutes(new org.json.JSONArray(candidates).toString(), timeoutMillis);
+                return true;
+            } catch (Exception e) {
+                if (!isNonFatalRouteError(e)) throw e;
+                return false;
+            }
+        } finally {
+            main.post(() -> {
+                if (lanDiscovering) {
+                    lanDiscovering = false;
+                    render();
+                    if (refreshRoutesDialog != null) refreshRoutesDialog.run();
+                }
+            });
         }
     }
     private Button routeChoiceButton(String label, boolean enabled, Runnable action) {
@@ -1498,7 +1571,7 @@ public final class MainActivity extends Activity {
     }
     private void probeAllRoutes() {
         JSONObject current = savedComputers.current();
-        if (current == null || probingRoutes) return;
+        if (current == null || probingRoutes || switchingRoute || pairingInProgress) return;
         java.util.List<String> list = new java.util.ArrayList<>(ConnectionStore.availableEndpoints(current));
         if (preferredEndpoint != null && !list.contains(preferredEndpoint)) list.add(preferredEndpoint);
         if (list.isEmpty()) return;
@@ -1511,13 +1584,18 @@ public final class MainActivity extends Activity {
         final String directory = identity == null ? new java.io.File(getNoBackupFilesDir(), "tailnet").getAbsolutePath()
             : new java.io.File(new java.io.File(getNoBackupFilesDir(), "tailnet"), identity).getAbsolutePath();
         final String selectedID = ConnectionStore.id(current);
+        final int probeGen = ++probeGeneration;
+        cancelProbeDiscovery();
+        final LanDiscovery.CancelToken discoveryCancel = probeDiscoveryCancel;
         probingRoutes = true;
-        routeRefreshNotice = null;
-        routeProbes.clear();
+        routeSwitchError = null;
+        routeRefreshNotice = "正在探测已有地址与扫描局域网…";
+        routeRefreshNoticeWarning = false;
+        for (String ep : list) routeProbes.remove(ep);
         if (refreshRoutesDialog != null) refreshRoutesDialog.run();
         probeWorker.execute(() -> {
-            Future<java.util.List<String>> discoveryFuture = !pin.isEmpty()
-                ? discoveryWorker.submit(() -> AndroidLanDiscovery.discover(getApplicationContext(), pin, LanDiscovery.DEFAULT_TIMEOUT_MS))
+            Future<LanDiscovery.DiscoveryResult> discoveryFuture = !pin.isEmpty()
+                ? discoveryWorker.submit(() -> AndroidLanDiscovery.discover(getApplicationContext(), pin, LanDiscovery.DEFAULT_TIMEOUT_MS, discoveryCancel))
                 : null;
             String raw = tailscale.probeRoutes(directory, rawEndpoints, pin, credential, 8000);
             java.util.Map<String, RouteProbeEntry> results = new java.util.HashMap<>();
@@ -1543,11 +1621,29 @@ public final class MainActivity extends Activity {
                 }
             } catch (Exception ignored) { }
 
-            java.util.List<String> discovered = java.util.Collections.emptyList();
+            final java.util.Map<String, RouteProbeEntry> round1Snapshot = new java.util.HashMap<>(results);
+            main.post(() -> {
+                if (probeGen != probeGeneration || !selectedID.equals(savedComputers.selected)) return;
+                JSONObject latest = savedComputers.current();
+                java.util.Set<String> keep = new java.util.HashSet<>();
+                if (latest != null) keep.addAll(ConnectionStore.availableEndpoints(latest));
+                if (preferredEndpoint != null) keep.add(preferredEndpoint);
+                for (java.util.Map.Entry<String, RouteProbeEntry> entry : round1Snapshot.entrySet()) {
+                    if (keep.contains(entry.getKey())) routeProbes.put(entry.getKey(), entry.getValue());
+                }
+                if (refreshRoutesDialog != null) refreshRoutesDialog.run();
+            });
+
+            LanDiscovery.DiscoveryResult discoveryResult = LanDiscovery.DiscoveryResult.empty(LanDiscovery.DiscoveryStatus.OK);
             if (discoveryFuture != null) {
-                try { discovered = discoveryFuture.get(); } catch (Exception ignored) { }
+                try {
+                    LanDiscovery.DiscoveryResult got = discoveryFuture.get();
+                    if (got != null) discoveryResult = got;
+                } catch (Exception ignored) {
+                    discoveryResult = LanDiscovery.DiscoveryResult.empty(LanDiscovery.DiscoveryStatus.FAILED);
+                }
             }
-            java.util.List<String> discoveredNewList = LanDiscovery.filterNewCandidates(discovered, list);
+            java.util.List<String> discoveredNewList = LanDiscovery.filterNewCandidates(discoveryResult.endpoints, list);
             if (discoveredNewList.size() > 8) discoveredNewList = discoveredNewList.subList(0, 8);
             java.util.Set<String> discoveredNewSet = new java.util.LinkedHashSet<>(discoveredNewList);
             java.util.LinkedHashSet<String> extraCandidates = new java.util.LinkedHashSet<>(discoveredNewSet);
@@ -1568,6 +1664,15 @@ public final class MainActivity extends Activity {
 
             boolean discoveredVerified = false;
             if (!extraCandidates.isEmpty()) {
+                final String round2Notice = !discoveredNewSet.isEmpty()
+                    ? "发现局域网新地址，正在验证…"
+                    : "已获取电脑新地址，正在验证…";
+                main.post(() -> {
+                    if (probeGen != probeGeneration || !selectedID.equals(savedComputers.selected)) return;
+                    routeRefreshNotice = round2Notice;
+                    routeRefreshNoticeWarning = false;
+                    if (refreshRoutesDialog != null) refreshRoutesDialog.run();
+                });
                 java.util.List<String> extraList = new java.util.ArrayList<>(extraCandidates);
                 String extraRaw = tailscale.probeRoutes(directory, new org.json.JSONArray(extraList).toString(), pin, credential, 8000);
                 try {
@@ -1591,6 +1696,11 @@ public final class MainActivity extends Activity {
                 } catch (Exception ignored) { }
             }
 
+            boolean anyReachable = false;
+            for (RouteProbeEntry entry : results.values()) {
+                if (entry.ok) { anyReachable = true; break; }
+            }
+
             JSONObject mergedCatalog = null;
             if (bestCatalogJson != null && bestCatalogSource != null) {
                 String merged = Androidnet.mergeRouteCatalog(bestCatalogJson, bestCatalogSource, pin, useEmbedded, !bestSourceManual);
@@ -1601,24 +1711,34 @@ public final class MainActivity extends Activity {
             final JSONObject finalCatalog = mergedCatalog;
             final String finalRawCatalog = bestCatalogJson;
             final boolean finalDiscoveredVerified = discoveredVerified;
+            final boolean finalAnyReachable = anyReachable;
+            final LanDiscovery.DiscoveryStatus finalDiscoveryStatus = discoveryResult.status;
             main.post(() -> {
+                if (probeGen != probeGeneration || !selectedID.equals(savedComputers.selected)) return;
                 probingRoutes = false;
-                if (!selectedID.equals(savedComputers.selected)) return;
                 boolean catalogChanged = finalCatalog != null && applyProbedCatalog(finalCatalog, finalRawCatalog, credential, pin, useEmbedded);
                 JSONObject latest = savedComputers.current();
                 java.util.Set<String> keep = new java.util.HashSet<>();
                 if (latest != null) keep.addAll(ConnectionStore.availableEndpoints(latest));
                 if (preferredEndpoint != null) keep.add(preferredEndpoint);
-                routeProbes.clear();
+                routeProbes.keySet().retainAll(keep);
                 for (java.util.Map.Entry<String, RouteProbeEntry> entry : results.entrySet()) {
                     if (keep.contains(entry.getKey())) routeProbes.put(entry.getKey(), entry.getValue());
                 }
+                routeRefreshNoticeWarning = false;
                 if (finalDiscoveredVerified && catalogChanged) {
                     routeRefreshNotice = "已在局域网发现电脑新地址并同步列表";
                 } else if (finalDiscoveredVerified) {
                     routeRefreshNotice = "已在局域网发现并验证电脑地址";
                 } else if (catalogChanged) {
                     routeRefreshNotice = "已从电脑同步最新地址列表";
+                } else if (!finalAnyReachable) {
+                    routeRefreshNoticeWarning = true;
+                    routeRefreshNotice = finalDiscoveryStatus == LanDiscovery.DiscoveryStatus.NO_WIFI
+                        ? "当前未连接 Wi-Fi，无法扫描局域网地址"
+                        : "未探测到可用地址，请确认电脑 WeQ 在线、与手机同局域网，或手动添加地址";
+                } else {
+                    routeRefreshNotice = null;
                 }
                 if (refreshRoutesDialog != null) refreshRoutesDialog.run();
             });
@@ -1643,6 +1763,9 @@ public final class MainActivity extends Activity {
             saveComputers(savedComputers.save(updated, false));
             preferredEndpoint = target;
             routeSwitchError = null;
+            routeRefreshNotice = null;
+            routeRefreshNoticeWarning = false;
+            publishConnectionHealth();
         } catch (Exception e) {
             routeSwitchError = "无法保存连接方式偏好。";
             if (refreshRoutesDialog != null) refreshRoutesDialog.run();
@@ -1665,6 +1788,8 @@ public final class MainActivity extends Activity {
         final WebGateway gateway = webGateway;
         final int revision = generation;
         final Client previous = node;
+        cancelRouteDiscovery();
+        final LanDiscovery.CancelToken discoveryCancel = routeDiscoveryCancel;
         switchingRoute = true;
         if (refreshRoutesDialog != null) refreshRoutesDialog.run();
         worker.execute(() -> {
@@ -1684,7 +1809,7 @@ public final class MainActivity extends Activity {
                     try {
                         candidate.connectRoutes();
                     } catch (Exception connectErr) {
-                        if (pinRoute || !isNonFatalRouteError(connectErr) || !tryDiscoverAndSelect(candidate, pin, fullList, 8000)) {
+                        if (pinRoute || !isNonFatalRouteError(connectErr) || !tryDiscoverAndSelect(candidate, pin, fullList, 8000, discoveryCancel)) {
                             throw connectErr;
                         }
                     }
@@ -1751,8 +1876,12 @@ public final class MainActivity extends Activity {
                     }
                     online = false;
                     computerVerified = false;
+                    JSONObject latestComputer = savedComputers.current();
+                    boolean missingPinned = target != null && latestComputer != null && !ConnectionStore.availableEndpoints(latestComputer).contains(target);
                     routeSwitchError = target != null
-                        ? "已固定连接 " + target + "，但当前无法访问。可切回自动选路或选择其他地址。"
+                        ? (missingPinned
+                            ? "已固定的地址 " + target + " 已不在电脑当前地址列表中，可切回自动选路或选择其他地址。"
+                            : "已固定连接 " + target + "，但当前无法访问。可切回自动选路或选择其他地址。")
                         : (msg == null || msg.isEmpty() ? "切换失败，请检查网络或地址状态。" : msg);
                     health.checkFailed(SystemClock.elapsedRealtime());
                     publishConnectionHealth();
@@ -1789,6 +1918,17 @@ public final class MainActivity extends Activity {
             computers.addView(button("添加电脑", () -> { menu.dismiss(); beginAddingComputer(); }));
         }
         LinearLayout connection = settingsGroup(content, "连接详情", insideWeb ? 16 : 0);
+        boolean pinnedFailing = preferredEndpoint != null && !addingComputer
+            && (health.suspected || routeSwitchError != null
+                || (failure != null && failure.kind == FailureKind.CONNECTION)
+                || (webGateway != null && !online));
+        if (pinnedFailing) {
+            TextView pinnedWarning = text("当前已固定地址（" + preferredEndpoint + "），连接失败时不会自动切换。可在「连接方式与地址」中切回自动选路或更换地址。", 13);
+            pinnedWarning.setTextColor(Color.rgb(198, 40, 40));
+            LinearLayout.LayoutParams warnParams = new LinearLayout.LayoutParams(-1, -2);
+            warnParams.bottomMargin = dp(8);
+            connection.addView(pinnedWarning, warnParams);
+        }
         TextView details = text(connectionDetails(), 14);
         details.setTextIsSelectable(true);
         connection.addView(details, new LinearLayout.LayoutParams(-1, -2));
@@ -1799,7 +1939,7 @@ public final class MainActivity extends Activity {
             }));
         }
         if (savedComputers.current() != null && !addingComputer) {
-            connection.addView(button("切换连接方式 / 地址", () -> {
+            connection.addView(button("连接方式与地址", () -> {
                 menu.dismiss();
                 showRoutesDialog();
             }));
@@ -2230,8 +2370,11 @@ public final class MainActivity extends Activity {
         dataSaverMode = "auto";
         closeWeb();
         generation++;
+        probeGeneration++;
+        cancelRouteDiscovery();
+        cancelProbeDiscovery();
         pairingInProgress = false; approvalInFlight = false;
-        main.removeCallbacks(approvalPoll); endpoint = null; activeEndpoint = null; routeSwitchError = null; routeRefreshNotice = null; switchingRoute = false; probingRoutes = false; routeProbes.clear(); probingEndpoints.clear(); unversionedComputerWeb = false; token = null; fingerprint = null; connectionRoutes = null; allowsEmbedded = false; claimID = null; paired = false; restoring = false; updatingConnection = false;
+        main.removeCallbacks(approvalPoll); endpoint = null; activeEndpoint = null; routeSwitchError = null; routeRefreshNotice = null; routeRefreshNoticeWarning = false; switchingRoute = false; probingRoutes = false; lanDiscovering = false; routeProbes.clear(); probingEndpoints.clear(); unversionedComputerWeb = false; token = null; fingerprint = null; connectionRoutes = null; allowsEmbedded = false; claimID = null; paired = false; restoring = false; updatingConnection = false;
         computerVerified = false; failure = null; busy = false;
     }
     private void pair() {
@@ -2288,6 +2431,7 @@ public final class MainActivity extends Activity {
         node = null;
         if (previous != null) closeClient(previous);
         generation++;
+        cancelRouteDiscovery();
     }
 
     private void startDirect(String address, String pin, boolean pairing, Runnable next) {
@@ -2306,7 +2450,7 @@ public final class MainActivity extends Activity {
         startMulti(routes, pin, token, useEmbedded, false, "", next);
     }
     private void startMulti(String routes, String pin, String token, boolean useEmbedded, boolean pinRoute, String manualRoutes, Runnable next) {
-        beginRoute(); pairingInProgress = token.isEmpty(); busy = true; final int revision = generation; render();
+        beginRoute(); pairingInProgress = token.isEmpty(); busy = true; final int revision = generation; final LanDiscovery.CancelToken discoveryCancel = routeDiscoveryCancel; render();
         worker.execute(() -> {
             try {
                 Future<?> pendingClose = closing;
@@ -2334,7 +2478,7 @@ public final class MainActivity extends Activity {
                                     org.json.JSONArray arr = new org.json.JSONArray(routes);
                                     for (int i = 0; i < arr.length(); i++) tried.add(arr.optString(i, ""));
                                 } catch (Exception ignored) { }
-                                if (!canDiscover || !tryDiscoverAndSelect(client, pin, tried, 8000)) {
+                                if (!canDiscover || !tryDiscoverAndSelect(client, pin, tried, 8000, discoveryCancel)) {
                                     throw connectErr;
                                 }
                             }
@@ -2371,7 +2515,13 @@ public final class MainActivity extends Activity {
                     connectionRoutes = new org.json.JSONArray(link.endpoints).toString();
                     resume.run();
                 });
-            else if (link.fingerprint != null) startDirect(link.endpoint, link.fingerprint, false, resume);
+            else if (link.fingerprint != null) {
+                String singleRoute = new org.json.JSONArray().put(link.endpoint).toString();
+                startMulti(singleRoute, link.fingerprint, credential, false, false, "", () -> {
+                    connectionRoutes = singleRoute;
+                    resume.run();
+                });
+            }
             else resume.run();
             updatingConnection = true;
         };
@@ -2391,13 +2541,23 @@ public final class MainActivity extends Activity {
     }
     private void failRoute(int revision, Exception e) {
         // 选路探测已包含鉴权状态读取，撤销授权要在建连阶段直接清凭据，而不是当成普通网络失败。
-        String message = e.getMessage();
-        if (message != null && message.contains("设备未授权")) fail(revision, AUTHORIZATION_REJECTED);
-        else if (message != null && message.contains("certificate changed"))
-            fail(revision, "电脑证书已变化。请核对电脑后扫码更新连接。", FailureKind.VERIFICATION);
-        else if (preferredEndpoint != null)
-            fail(revision, "已固定连接 " + preferredEndpoint + "，但当前无法访问。可切回自动选路或选择其他地址。", FailureKind.CONNECTION);
-        else fail(revision, "请确认电脑上的 WeQ 正在运行，且手机能访问电脑。", FailureKind.CONNECTION);
+        final String message = e == null ? null : e.getMessage();
+        main.post(() -> {
+            if (revision != generation) return;
+            if (message != null && message.contains("设备未授权")) fail(revision, AUTHORIZATION_REJECTED);
+            else if (message != null && message.contains("certificate changed"))
+                fail(revision, "电脑证书已变化。请核对电脑后扫码更新连接。", FailureKind.VERIFICATION);
+            else if (preferredEndpoint != null) {
+                JSONObject current = savedComputers.current();
+                boolean missing = current != null && !ConnectionStore.availableEndpoints(current).contains(preferredEndpoint);
+                String detail = missing
+                    ? "已固定的地址 " + preferredEndpoint + " 已不在电脑当前地址列表中，可切回自动选路或选择其他地址。"
+                    : "已固定连接 " + preferredEndpoint + "，但当前无法访问。可切回自动选路或选择其他地址。";
+                fail(revision, detail, FailureKind.CONNECTION);
+            } else {
+                fail(revision, "请确认电脑上的 WeQ 正在运行，且手机能访问电脑。", FailureKind.CONNECTION);
+            }
+        });
     }
     private String webCodeDirectory() { return new java.io.File(getCacheDir(), "web-code").getAbsolutePath(); }
 
@@ -2573,6 +2733,7 @@ public final class MainActivity extends Activity {
         final boolean liveCheck = webLoaded;
         final WebGateway gateway = webGateway;
         final int epoch = healthEpoch;
+        final LanDiscovery.CancelToken discoveryCancel = routeDiscoveryCancel;
         if (webLoaded) { health.beginCheck(SystemClock.elapsedRealtime()); scheduleConnectionWarning(); }
         busy = true; failure = null; render();
         worker.execute(() -> {
@@ -2586,7 +2747,7 @@ public final class MainActivity extends Activity {
                     } catch (Exception checkErr) {
                         boolean canDiscover = recoverRoutes && !pinnedRoute && !knownPin.isEmpty()
                             && isNonFatalRouteError(checkErr) && revision == generation && epoch == healthEpoch;
-                        if (canDiscover && tryDiscoverAndSelect(client, knownPin, knownEndpoints, Math.max(timeout, 5000L))) {
+                        if (canDiscover && tryDiscoverAndSelect(client, knownPin, knownEndpoints, Math.max(timeout, 5000L), discoveryCancel)) {
                             raw = client.request(address, "/v1/status", "GET", credential, "");
                         } else {
                             throw checkErr;

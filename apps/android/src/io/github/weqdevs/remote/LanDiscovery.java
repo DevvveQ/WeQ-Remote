@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -18,7 +19,83 @@ final class LanDiscovery {
     static final String PROTOCOL_VERSION = "1";
     static final long DEFAULT_TIMEOUT_MS = 3000L;
 
+    enum DiscoveryStatus {
+        OK, NO_WIFI, FAILED, CANCELLED
+    }
+
+    static final class DiscoveryResult {
+        final List<String> endpoints;
+        final DiscoveryStatus status;
+
+        DiscoveryResult(List<String> endpoints, DiscoveryStatus status) {
+            this.endpoints = endpoints == null
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(endpoints));
+            this.status = status == null ? DiscoveryStatus.FAILED : status;
+        }
+
+        static DiscoveryResult empty(DiscoveryStatus status) {
+            return new DiscoveryResult(Collections.emptyList(), status);
+        }
+    }
+
+    /**
+     * 轻量取消令牌：支持绑定等待锁，在取消时立刻唤醒处于 wait 中的发现扫描。
+     */
+    static final class CancelToken {
+        private final Object guard = new Object();
+        private final ArrayList<Object> waiterLocks = new ArrayList<>();
+        private volatile boolean cancelled;
+
+        boolean isCancelled() {
+            return cancelled;
+        }
+
+        boolean attach(Object lock) {
+            if (lock == null) return !cancelled;
+            synchronized (guard) {
+                if (cancelled) return false;
+                if (!waiterLocks.contains(lock)) waiterLocks.add(lock);
+                return true;
+            }
+        }
+
+        void detach(Object lock) {
+            if (lock == null) return;
+            synchronized (guard) {
+                waiterLocks.remove(lock);
+            }
+        }
+
+        void cancel() {
+            ArrayList<Object> locks;
+            synchronized (guard) {
+                if (cancelled) return;
+                cancelled = true;
+                locks = new ArrayList<>(waiterLocks);
+                waiterLocks.clear();
+            }
+            for (Object lock : locks) {
+                synchronized (lock) {
+                    lock.notifyAll();
+                }
+            }
+        }
+    }
+
     private LanDiscovery() { }
+
+    static String serviceKey(String serviceName) {
+        if (serviceName == null) return null;
+        String normalized = serviceName.trim().toLowerCase(Locale.ROOT);
+        return normalized.isEmpty() ? null : normalized;
+    }
+
+    static boolean isPreferredServiceName(String serviceName, String expectedId) {
+        if (serviceName == null || expectedId == null || expectedId.length() < 8) return false;
+        String prefix = ("weq-" + expectedId.substring(0, 8)).toLowerCase(Locale.ROOT);
+        return serviceName.trim().toLowerCase(Locale.ROOT).startsWith(prefix);
+    }
 
     static String discoveryId(String fingerprint) {
         if (fingerprint == null) return null;

@@ -47,4 +47,51 @@ final class LanDiscoveryTests: XCTestCase {
         let c = URL(string: "https://10.0.0.5:7691")!
         XCTAssertEqual(LanDiscovery.filterNewCandidates([a, b, b, c], excluding: [a]), [b, c])
     }
+
+    func testFilterNewCandidatesPreservesOrderAndCapsAtMaxCandidates() {
+        let existing = [URL(string: "https://192.168.1.1:7691")!, URL(string: "https://192.168.1.2:7691")!]
+        var discovered: [URL] = [existing[0], existing[1]]
+        let fresh: [URL] = (10..<22).map { URL(string: "https://192.168.1.\($0):7691")! }
+        discovered.append(fresh[0])
+        discovered.append(fresh[0]) // duplicate should not consume cap slot
+        discovered.append(contentsOf: fresh.dropFirst())
+
+        let filtered = LanDiscovery.filterNewCandidates(discovered, excluding: existing)
+        XCTAssertEqual(filtered.count, LanDiscovery.maxCandidates)
+        XCTAssertEqual(filtered, Array(fresh.prefix(LanDiscovery.maxCandidates)))
+        XCTAssertEqual(LanDiscovery.filterNewCandidates(fresh, excluding: [], limit: 3), Array(fresh.prefix(3)))
+        XCTAssertEqual(LanDiscovery.filterNewCandidates(fresh, excluding: [], limit: 0), [])
+    }
+
+    func testResolveInterfaceIndicesDeduplicatesSortsAndFallsBack() {
+        // Explicit endpoint interface takes precedence.
+        XCTAssertEqual(
+            LanDiscovery.resolveInterfaceIndices(endpointInterfaceIndex: 7, resultInterfaceIndices: [12, 4]),
+            [7]
+        )
+        // Nil endpoint interface falls back to deduplicated, sorted result interfaces (ignoring 0/any).
+        XCTAssertEqual(
+            LanDiscovery.resolveInterfaceIndices(endpointInterfaceIndex: nil, resultInterfaceIndices: [12, 0, 5, 12, 3]),
+            [3, 5, 12]
+        )
+        // Endpoint interface 0 (any) also inspects result interfaces.
+        XCTAssertEqual(
+            LanDiscovery.resolveInterfaceIndices(endpointInterfaceIndex: 0, resultInterfaceIndices: [9, 2]),
+            [2, 9]
+        )
+        // Both empty falls back to anyInterfaceIndex.
+        XCTAssertEqual(
+            LanDiscovery.resolveInterfaceIndices(endpointInterfaceIndex: nil, resultInterfaceIndices: []),
+            [0]
+        )
+        XCTAssertEqual(
+            LanDiscovery.resolveInterfaceIndices(endpointInterfaceIndex: nil, resultInterfaceIndices: [0], anyInterfaceIndex: 0),
+            [0]
+        )
+    }
+
+    func testLanDiscoveryResultConstants() {
+        XCTAssertEqual(LanDiscoveryResult.empty, LanDiscoveryResult(urls: [], permissionDenied: false))
+        XCTAssertEqual(LanDiscoveryResult.denied, LanDiscoveryResult(urls: [], permissionDenied: true))
+    }
 }
