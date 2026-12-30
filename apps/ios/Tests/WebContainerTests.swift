@@ -329,17 +329,35 @@ final class WebContainerTests: XCTestCase {
     }
 
     @MainActor
-    func testPageZoomInitializesUpdatesAndClampsWKWebViewZoom() {
+    func testPageZoomInitializesUpdatesAndClampsViewportScript() {
         let session = RemoteWebSession(configuration: WKWebViewConfiguration(),
                                        endpoint: URL(string: "https://192.168.1.8:7691")!,
                                        pageZoomPercent: 85)
         defer { session.close() }
-        XCTAssertEqual(session.view.pageZoom, 0.85, accuracy: 0.001)
+        func zoomScripts() -> [String] {
+            session.view.configuration.userContentController.userScripts
+                .map(\.source)
+                .filter { $0.hasPrefix(RemotePageZoom.scriptPrefix) }
+        }
+        XCTAssertEqual(session.view.pageZoom, 1.0, accuracy: 0.001)
+        XCTAssertEqual(zoomScripts().count, 1)
+        XCTAssertTrue(zoomScripts()[0].contains("initial-scale=0.85, minimum-scale=0.85, maximum-scale=0.85"))
+
         session.updatePageZoomPercent(125)
-        XCTAssertEqual(session.view.pageZoom, 1.25, accuracy: 0.001)
+        XCTAssertEqual(session.view.pageZoom, 1.0, accuracy: 0.001)
+        XCTAssertEqual(zoomScripts().count, 1)
+        XCTAssertTrue(zoomScripts()[0].contains("initial-scale=1.25, minimum-scale=1.25, maximum-scale=1.25"))
+
         session.updatePageZoomPercent(300)
-        XCTAssertEqual(session.view.pageZoom, 1.5, accuracy: 0.001)
+        XCTAssertEqual(zoomScripts().count, 1)
+        XCTAssertTrue(zoomScripts()[0].contains("initial-scale=1.50, minimum-scale=1.50, maximum-scale=1.50"))
+
         session.updatePageZoomPercent(10)
-        XCTAssertEqual(session.view.pageZoom, 0.7, accuracy: 0.001)
+        XCTAssertEqual(zoomScripts().count, 1)
+        XCTAssertTrue(zoomScripts()[0].contains("initial-scale=0.70, minimum-scale=0.70, maximum-scale=0.70"))
+
+        session.updatePageZoomPercent(100)
+        XCTAssertEqual(zoomScripts().count, 1)
+        XCTAssertTrue(zoomScripts()[0].contains("width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1"))
     }
 }

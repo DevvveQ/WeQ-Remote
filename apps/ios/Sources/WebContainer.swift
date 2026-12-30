@@ -17,8 +17,20 @@ enum RemoteWebStartupError: LocalizedError {
 }
 
 final class RemoteWebView: WKWebView {
+    var onSafeAreaInsetsChange: (() -> Void)?
+
     // WebKit 将编辑响应者的附加栏转交给 WebView；聊天操作由网页输入区提供。
     override var inputAccessoryView: UIView? { nil }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        onSafeAreaInsetsChange?()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { onSafeAreaInsetsChange?() }
+    }
 }
 
 private final class RemoteCaptureHandler: NSObject, WKScriptMessageHandler {
@@ -302,6 +314,7 @@ final class RemoteKeyboardController {
     private(set) var managed = false
     private(set) var currentOverlap: CGFloat = 0
     private var pageZoom: CGFloat = 1
+    private var lastPublishedSafeBottom: CGFloat = 0
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -379,7 +392,7 @@ final class RemoteKeyboardController {
     }
 
     private func resetScrollOffsetIfNeeded(_ scrollView: UIScrollView, onlyWhenKeyboardActive: Bool = false) {
-        guard managed, !resettingOffset, abs(scrollView.zoomScale - 1) <= 0.01 else { return }
+        guard managed, !resettingOffset, abs(scrollView.zoomScale - pageZoom) <= 0.02 else { return }
         if onlyWhenKeyboardActive && currentOverlap <= 0 { return }
         let offset = scrollView.contentOffset
         guard abs(offset.x) > 0.5 || abs(offset.y) > 0.5 else { return }
@@ -424,9 +437,13 @@ final class RemoteKeyboardController {
         let safeScale = max(0.1, scale)
         guard abs(pageZoom - safeScale) > 0.0001 else { return }
         pageZoom = safeScale
-        guard managed else { return }
-        let safeBottom = max(0, webView?.safeAreaInsets.bottom ?? 0)
-        if currentOverlap > 0 || safeBottom > 0 {
+        refreshSafeArea()
+    }
+
+    func refreshSafeArea() {
+        guard managed, let view = webView, view.window != nil else { return }
+        let safeBottom = max(0, view.safeAreaInsets.bottom)
+        if currentOverlap > 0 || safeBottom > 0 || lastPublishedSafeBottom > 0 {
             publish(phase: "settle", height: currentOverlap, target: currentOverlap, durationMs: 0, easing: "")
         }
     }
@@ -435,6 +452,7 @@ final class RemoteKeyboardController {
         guard let view = webView else { return }
         let zoom = max(0.1, pageZoom)
         let safeBottom = max(0, view.safeAreaInsets.bottom) / zoom
+        lastPublishedSafeBottom = safeBottom
         let h = String(format: "%.2f", Double(height / zoom))
         let t = String(format: "%.2f", Double(target / zoom))
         let s = String(format: "%.2f", Double(safeBottom))
@@ -483,6 +501,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     private let fingerprint: String?
     private var themeAccent: String
     private var pageZoomPercent: Int
+    private var appliedSafeAreaInsets: RemotePageZoom.SafeAreaInsets?
     private var downloads: [ObjectIdentifier: (WKDownload, URL, UUID?)] = [:]
     private var closed = false
     private var startupTimeout: Task<Void, Never>?
@@ -549,24 +568,55 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         updateDocumentSetting(prefix: Self.themeAccentPrefix, script: Self.themeAccentScript(accent))
     }
 
+    private func currentSafeAreaInsets() -> RemotePageZoom.SafeAreaInsets? {
+        guard view.window != nil else { return appliedSafeAreaInsets }
+        let insets = view.safeAreaInsets
+        return RemotePageZoom.SafeAreaInsets(
+            top: Double(max(0, insets.top)),
+            right: Double(max(0, insets.right)),
+            bottom: Double(max(0, insets.bottom)),
+            left: Double(max(0, insets.left))
+        )
+    }
+
+    private func pageZoomScript() -> String {
+        RemotePageZoom.documentScript(percent: pageZoomPercent, safeAreaInsets: appliedSafeAreaInsets)
+    }
+
+    private func handleSafeAreaInsetsChange() {
+        guard !closed else { return }
+        let next = currentSafeAreaInsets()
+        guard next != appliedSafeAreaInsets else { return }
+        appliedSafeAreaInsets = next
+        if pageZoomPercent != RemotePageZoom.defaultPercent {
+            updateDocumentSetting(prefix: RemotePageZoom.scriptPrefix, script: pageZoomScript())
+        }
+        keyboard?.refreshSafeArea()
+    }
+
     func updatePageZoomPercent(_ percent: Int) {
         let clamped = RemotePageZoom.clamped(percent)
         guard !closed, clamped != pageZoomPercent else { return }
         pageZoomPercent = clamped
+        appliedSafeAreaInsets = currentSafeAreaInsets()
+        updateDocumentSetting(prefix: RemotePageZoom.scriptPrefix, script: pageZoomScript())
         let zoom = CGFloat(RemotePageZoom.scale(for: clamped))
-        view.pageZoom = zoom
         keyboard?.updatePageZoom(zoom)
         if windowLayout.width > 0 && windowLayout.height > 0 {
             publishWindowLayout()
         }
     }
 
-    private func updateDocumentSetting(prefix: String, script: String) {
+    private func replaceDocumentSettingScript(prefix: String, script: String) {
         let content = view.configuration.userContentController
         let scripts = content.userScripts.filter { !$0.source.hasPrefix(prefix) }
         content.removeAllUserScripts()
         content.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         for existing in scripts { content.addUserScript(existing) }
+    }
+
+    private func updateDocumentSetting(prefix: String, script: String) {
+        replaceDocumentSettingScript(prefix: prefix, script: script)
         view.evaluateJavaScript(script, completionHandler: nil)
     }
 
@@ -581,12 +631,15 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         configuration.allowsInlineMediaPlayback = true
         configuration.applicationNameForUserAgent = "WeQRemote"
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
-        view = RemoteWebView(frame: .zero, configuration: configuration)
-        view.pageZoom = CGFloat(RemotePageZoom.scale(for: self.pageZoomPercent))
+        let webView = RemoteWebView(frame: .zero, configuration: configuration)
+        view = webView
         view.isOpaque = false
         view.backgroundColor = .clear
         view.scrollView.backgroundColor = .clear
         super.init()
+        webView.onSafeAreaInsetsChange = { [weak self] in self?.handleSafeAreaInsetsChange() }
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: pageZoomScript(), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.userContentController.addUserScript(WKUserScript(
             source: networkCost.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         configuration.userContentController.addUserScript(WKUserScript(
@@ -637,7 +690,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.keyboardInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         keyboard = RemoteKeyboardController(webView: view)
-        keyboard?.updatePageZoom(view.pageZoom)
+        keyboard?.updatePageZoom(CGFloat(RemotePageZoom.scale(for: self.pageZoomPercent)))
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.connectionHealthScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if let url = Bundle.main.url(forResource: "web-startup-progress", withExtension: "js"),
@@ -684,6 +737,12 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard !closed else { return }
+        if pageZoomPercent != RemotePageZoom.defaultPercent {
+            appliedSafeAreaInsets = currentSafeAreaInsets()
+            if appliedSafeAreaInsets != nil {
+                updateDocumentSetting(prefix: RemotePageZoom.scriptPrefix, script: pageZoomScript())
+            }
+        }
         if windowLayout.width > 0 && windowLayout.height > 0 {
             publishWindowLayout()
         }
@@ -1054,6 +1113,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         downloads.removeAll()
         view.stopLoading()
         // 关闭时允许清空页面，避免来源限制拦住 about:blank，残留旧会话画面。
+        (view as? RemoteWebView)?.onSafeAreaInsetsChange = nil
         view.navigationDelegate = nil
         view.uiDelegate = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName: "weqCapture")
