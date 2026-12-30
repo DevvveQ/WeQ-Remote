@@ -318,17 +318,36 @@ final class RemoteModel: ObservableObject {
     }
 
     private func probeSingleRoute(_ url: URL, token: String, pin: String?, enrollment: String?) async -> (state: RouteProbeState, routes: RemoteConnectionRoutes?) {
-        if url.scheme == "http" && !network.hasRunningNode(for: enrollment) {
-            let message = network.message
-            if message == "网络连接失败，请重试" {
-                return (.failed(message), nil)
+        let embeddedBase: URL?
+        if url.scheme == "http" {
+            guard PairingInvitation.isTailnetEndpoint(url) else {
+                return (.failed(routeProbeErrorMessage(RemoteError.invitation)), nil)
             }
-            let reason = (message == "未启动" || message == "已连接") ? "内嵌网络未启动" : message
-            return (.inactive(reason), nil)
+            guard let base = await network.refreshRunningAPI(for: enrollment) else {
+                switch embeddedRouteProbeFallback(
+                    message: network.message,
+                    hasNodeOrStartupForState: network.hasNodeOrStartup(for: enrollment)
+                ) {
+                case .failed(let reason): return (.failed(reason), nil)
+                case .inactive(let reason): return (.inactive(reason), nil)
+                }
+            }
+            embeddedBase = base
+        } else {
+            embeddedBase = nil
         }
         do {
             // 首拍含冷建连与握手（8s 上限），次拍复用同一连接测热请求 RTT（4s 上限）。
-            let probeAPI = try await connectionAPI(endpoint: url, fingerprint: pin, timeout: 12)
+            // 对内嵌地址直接复用已就绪的环回基址，不经 readyAPI，确保探测绝不启动新节点。
+            let probeAPI: RemoteAPI
+            if let embeddedBase {
+                let configuration = EmbeddedNetwork.configuration()
+                configuration.timeoutIntervalForResource = 12
+                let session = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
+                probeAPI = RemoteAPI(endpoint: url, session: session, deviceInfo: deviceInfo, embeddedAPI: embeddedBase)
+            } else {
+                probeAPI = try await connectionAPI(endpoint: url, fingerprint: pin, timeout: 12)
+            }
             defer { probeAPI.session.invalidateAndCancel() }
             let connectStart = ContinuousClock.now
             let value: ComputerStatus = try await probeAPI.request("v1/status", token: token, timeout: 8)

@@ -247,6 +247,68 @@ func routeProbeErrorMessage(_ error: Error) -> String {
     return "不可达"
 }
 
+enum RemoteTransportConfiguration {
+    /// 局域网、系统 Tailscale（TUN 路由）与本机环回接口均禁用系统或 VPN 下发的 HTTP 代理，
+    /// 避免在 Shadowrocket 等代理下把私网或环回请求送入 HTTP 代理导致超时或不可达。
+    static func direct(requestTimeout: TimeInterval = 12, resourceTimeout: TimeInterval = 15) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = resourceTimeout
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.connectionProxyDictionary = [:]
+        return configuration
+    }
+}
+
+struct EmbeddedNetworkStatusPresentation: Equatable {
+    let connected: Bool
+    let message: String
+}
+
+/// 将内嵌 Tailscale 的 BackendState 映射为界面展示。
+/// 当节点留在内存但已无活跃连接等待者（例如先前的并发选路已被取消）且后端尚未就绪时，
+/// 不继续停留为「正在连接」，而是如实展示「内嵌网络未就绪」。
+func embeddedNetworkStatusPresentation(backendState: String, activelyConnecting: Bool) -> EmbeddedNetworkStatusPresentation {
+    switch backendState {
+    case "Running":
+        return .init(connected: true, message: "已连接")
+    case "NeedsLogin":
+        return .init(connected: false, message: "等待网络登录")
+    case "NeedsMachineAuth":
+        return .init(connected: false, message: "等待网络管理员批准")
+    case "Starting", "NoState":
+        return .init(connected: false, message: activelyConnecting ? "正在连接" : "内嵌网络未就绪")
+    case "Stopped", "InUseOtherUser":
+        return .init(connected: false, message: "内嵌网络未就绪")
+    default:
+        return .init(connected: false, message: "网络连接失败，请重试")
+    }
+}
+
+enum EmbeddedProbeFallback: Equatable {
+    case inactive(String)
+    case failed(String)
+}
+
+func embeddedRouteProbeFallback(message: String, hasNodeOrStartupForState: Bool) -> EmbeddedProbeFallback {
+    if !hasNodeOrStartupForState {
+        return .inactive("内嵌网络未启动")
+    }
+    if message == "网络连接失败，请重试" {
+        return .failed(message)
+    }
+    if message == "未启动" {
+        return .inactive("内嵌网络未启动")
+    }
+    if message == "已连接" {
+        return .inactive("内嵌网络未就绪")
+    }
+    return .inactive(message)
+}
+
 struct SavedConnection: Codable, Identifiable {
     static let maxManualEndpoints = 8
 

@@ -39,6 +39,9 @@ final class EmbeddedNetwork: ObservableObject {
     private var starting: Task<Void, Never>?
     private var startupWaiters: [UUID: AsyncThrowingStream<URL, Error>.Continuation] = [:]
     private var closing: Task<Void, Never>?
+    private var readyWaiters = 0
+    private var statusEpoch = 0
+    private var idleStatusSync: Task<Void, Never>?
     private let controlURL: String
     private var enrollmentKey: String?
     private(set) var stateName: String?
@@ -62,6 +65,35 @@ final class EmbeddedNetwork: ObservableObject {
 
     func hasRunningNode(for state: String?) -> Bool {
         connected && apiBase != nil && stateName == state
+    }
+
+    func hasNodeOrStartup(for state: String?) -> Bool {
+        stateName == state && (node != nil || starting != nil)
+    }
+
+    /// 刷新已存在内嵌节点的当前状态，不启动新节点；若节点已在运行且本机环回入口存活，直接返回其 API 基址。
+    func refreshRunningAPI(for state: String?) async -> URL? {
+        guard stateName == state else { return nil }
+        idleStatusSync?.cancel()
+        idleStatusSync = nil
+        let generation = revision
+        let epoch = statusEpoch
+        guard let activeNode = node, let currentBase = apiBase else { return nil }
+        if let data = try? await activeNode.statusJSON(),
+           let status = try? JSONDecoder().decode(TailnetStatus.self, from: data) {
+            guard generation == revision, node === activeNode else { return nil }
+            if epoch == statusEpoch {
+                apply(status: status, activelyConnecting: readyWaiters > 0 || starting != nil)
+            }
+        } else if generation == revision, node === activeNode, epoch == statusEpoch,
+                  readyWaiters == 0, starting == nil, !connected, message == "正在连接" {
+            statusEpoch += 1
+            message = "内嵌网络未就绪"
+        }
+        guard generation == revision, hasRunningNode(for: state) else { return nil }
+        guard await ensureEmbeddedAPI(for: generation) else { return nil }
+        guard generation == revision, node === activeNode, hasRunningNode(for: state), apiBase == currentBase else { return nil }
+        return currentBase
     }
 
     func removeEnrollmentState(_ state: String) {
@@ -140,6 +172,9 @@ final class EmbeddedNetwork: ObservableObject {
     }
 
     private func startNode() {
+        idleStatusSync?.cancel()
+        idleStatusSync = nil
+        statusEpoch += 1
         let generation = revision
         let pendingClose = closing
         let control = controlURL
@@ -190,6 +225,7 @@ final class EmbeddedNetwork: ObservableObject {
         guard generation == revision else { return }
         starting = nil
         if case .failure = result { message = "网络连接失败，请重试" }
+        let hadWaiters = !startupWaiters.isEmpty
         for waiter in startupWaiters.values {
             switch result {
             case .success(let base): waiter.yield(base); waiter.finish()
@@ -197,13 +233,90 @@ final class EmbeddedNetwork: ObservableObject {
             }
         }
         startupWaiters.removeAll()
+        if case .success = result, !hadWaiters, readyWaiters == 0, !connected {
+            scheduleIdleStatusSync(for: generation)
+        }
+    }
+
+    private func apply(status: TailnetStatus, activelyConnecting: Bool) {
+        statusEpoch += 1
+        let presentation = embeddedNetworkStatusPresentation(
+            backendState: status.BackendState,
+            activelyConnecting: activelyConnecting
+        )
+        connected = presentation.connected
+        loginURL = status.loginURL
+        address = connected ? status.TailscaleIPs?.first : nil
+        message = presentation.message
+    }
+
+    private func ensureEmbeddedAPI(for generation: Int) async -> Bool {
+        guard generation == revision, let activeNode = node else { return false }
+        let handle = await activeNode.tailscale ?? 0
+        guard generation == revision, node === activeNode, handle != 0 else { return false }
+        let alive = await Task.detached(priority: .userInitiated) {
+            WeQEnsureEmbeddedAPI(handle) == 1
+        }.value
+        guard alive, generation == revision, node === activeNode else { return false }
+        return true
+    }
+
+    private func scheduleIdleStatusSync(for generation: Int) {
+        idleStatusSync?.cancel()
+        let epoch = statusEpoch
+        idleStatusSync = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, generation == self.revision, epoch == self.statusEpoch,
+                  self.readyWaiters == 0, !self.connected else { return }
+            guard self.starting == nil else { return }
+            guard let activeNode = self.node else {
+                if self.message == "正在连接" {
+                    self.statusEpoch += 1
+                    self.message = "未启动"
+                }
+                return
+            }
+            if let data = try? await activeNode.statusJSON(),
+               let status = try? JSONDecoder().decode(TailnetStatus.self, from: data) {
+                guard !Task.isCancelled, generation == self.revision, epoch == self.statusEpoch,
+                      self.node === activeNode, self.readyWaiters == 0, self.starting == nil, !self.connected else { return }
+                self.apply(status: status, activelyConnecting: false)
+            } else if !Task.isCancelled, generation == self.revision, epoch == self.statusEpoch,
+                      self.node === activeNode, self.readyWaiters == 0, self.starting == nil, !self.connected,
+                      self.message == "正在连接" {
+                self.statusEpoch += 1
+                self.message = "内嵌网络未就绪"
+            }
+        }
     }
 
     func readyAPI(timeout: TimeInterval = 45) async throws -> URL {
+        try Task.checkCancellation()
+        idleStatusSync?.cancel()
+        idleStatusSync = nil
         let generation = revision
+        readyWaiters += 1
+        if !connected && starting == nil && (message == "未启动" || message == "内嵌网络未就绪" || message == "网络连接失败，请重试") {
+            statusEpoch += 1
+            message = "正在连接"
+        }
+        var cancelled = false
+        defer {
+            if generation == revision {
+                readyWaiters = max(0, readyWaiters - 1)
+                if cancelled && readyWaiters == 0 && !connected {
+                    scheduleIdleStatusSync(for: generation)
+                }
+            }
+        }
         do {
             return try await withRemoteTimeout(timeout) {
                 let base = try await self.openAPI()
+                try Task.checkCancellation()
+                guard generation == self.revision else { throw CancellationError() }
+                // 后台恢复后 iOS 可能回收环回监听；先确保本地接口可用再读状态与转发。
+                guard await self.ensureEmbeddedAPI(for: generation) else { throw RemoteError.network }
+                try Task.checkCancellation()
+                guard generation == self.revision else { throw CancellationError() }
                 let configuration = Self.configuration()
                 configuration.timeoutIntervalForRequest = timeout
                 configuration.timeoutIntervalForResource = timeout
@@ -214,20 +327,20 @@ final class EmbeddedNetwork: ObservableObject {
                 guard generation == self.revision else { throw CancellationError() }
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RemoteError.network }
                 let status = try JSONDecoder().decode(TailnetStatus.self, from: data)
-                self.connected = status.BackendState == "Running"
-                self.loginURL = status.loginURL
-                self.address = self.connected ? status.TailscaleIPs?.first : nil
-                switch status.BackendState {
-                case "Running": self.message = "已连接"; return base
-                case "NeedsLogin": self.message = "等待网络登录"
-                case "NeedsMachineAuth": self.message = "等待网络管理员批准"
-                default: self.message = "网络连接失败，请重试"
+                let stillConnecting = self.readyWaiters > 1 || self.starting != nil
+                self.apply(status: status, activelyConnecting: stillConnecting)
+                if status.BackendState == "Running" {
+                    return base
                 }
                 throw RemoteError.enrollment
             }
         } catch {
-            if Task.isCancelled || generation != revision { throw CancellationError() }
+            if Task.isCancelled || generation != revision {
+                cancelled = true
+                throw CancellationError()
+            }
             if case RemoteError.enrollment = error { throw error }
+            statusEpoch += 1
             connected = false
             message = "网络连接失败，请重试"
             throw RemoteError.network
@@ -381,14 +494,7 @@ final class EmbeddedNetwork: ObservableObject {
     }
 
     static func configuration() -> URLSessionConfiguration {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 12
-        configuration.timeoutIntervalForResource = 15
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return configuration
+        RemoteTransportConfiguration.direct()
     }
 
     func stop(waitForClose: Bool = true) async {
@@ -398,6 +504,10 @@ final class EmbeddedNetwork: ObservableObject {
 
     func beginStop() {
         revision += 1
+        statusEpoch += 1
+        readyWaiters = 0
+        idleStatusSync?.cancel()
+        idleStatusSync = nil
         enrollmentKey = nil
         enabled = false
         connected = false

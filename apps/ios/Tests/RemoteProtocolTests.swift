@@ -525,6 +525,97 @@ final class RemoteProtocolTests: XCTestCase {
         XCTAssertEqual(routeProbeErrorMessage(URLError(.cannotConnectToHost)), "不可达")
     }
 
+    func testDirectTransportConfigurationDisablesSystemHTTPProxy() {
+        let config = RemoteTransportConfiguration.direct()
+        XCTAssertNotNil(config.connectionProxyDictionary)
+        XCTAssertTrue(config.connectionProxyDictionary?.isEmpty == true)
+        XCTAssertFalse(config.httpShouldSetCookies)
+        XCTAssertNil(config.httpCookieStorage)
+        XCTAssertNil(config.urlCache)
+        XCTAssertEqual(config.requestCachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertEqual(config.timeoutIntervalForRequest, 12)
+        XCTAssertEqual(config.timeoutIntervalForResource, 15)
+    }
+
+    func testEmbeddedNetworkStatusPresentationAndProbeFallbackAvoidStuckConnecting() {
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "Running", activelyConnecting: false),
+            .init(connected: true, message: "已连接")
+        )
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "NeedsLogin", activelyConnecting: false),
+            .init(connected: false, message: "等待网络登录")
+        )
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "NeedsMachineAuth", activelyConnecting: true),
+            .init(connected: false, message: "等待网络管理员批准")
+        )
+        // 正在连接中且仍处于 Starting/NoState 时如实显示「正在连接」
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "Starting", activelyConnecting: true),
+            .init(connected: false, message: "正在连接")
+        )
+        // 选路取消后已无活跃等待者时，不再长期卡在「正在连接」
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "Starting", activelyConnecting: false),
+            .init(connected: false, message: "内嵌网络未就绪")
+        )
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "NoState", activelyConnecting: false),
+            .init(connected: false, message: "内嵌网络未就绪")
+        )
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "Stopped", activelyConnecting: true),
+            .init(connected: false, message: "内嵌网络未就绪")
+        )
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "InUseOtherUser", activelyConnecting: false),
+            .init(connected: false, message: "内嵌网络未就绪")
+        )
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "UnexpectedState", activelyConnecting: false),
+            .init(connected: false, message: "网络连接失败，请重试")
+        )
+        XCTAssertEqual(
+            embeddedNetworkStatusPresentation(backendState: "UnexpectedState", activelyConnecting: true),
+            .init(connected: false, message: "网络连接失败，请重试")
+        )
+
+        // 探测回退文案区分未启动、未就绪、等待登录、正在连接与失败
+        XCTAssertEqual(
+            embeddedRouteProbeFallback(message: "正在连接", hasNodeOrStartupForState: false),
+            .inactive("内嵌网络未启动")
+        )
+        XCTAssertEqual(
+            embeddedRouteProbeFallback(message: "网络连接失败，请重试", hasNodeOrStartupForState: false),
+            .inactive("内嵌网络未启动")
+        )
+        XCTAssertEqual(
+            embeddedRouteProbeFallback(message: "网络连接失败，请重试", hasNodeOrStartupForState: true),
+            .failed("网络连接失败，请重试")
+        )
+        XCTAssertEqual(
+            embeddedRouteProbeFallback(message: "未启动", hasNodeOrStartupForState: true),
+            .inactive("内嵌网络未启动")
+        )
+        XCTAssertEqual(
+            embeddedRouteProbeFallback(message: "等待网络登录", hasNodeOrStartupForState: true),
+            .inactive("等待网络登录")
+        )
+        XCTAssertEqual(
+            embeddedRouteProbeFallback(message: "内嵌网络未就绪", hasNodeOrStartupForState: true),
+            .inactive("内嵌网络未就绪")
+        )
+        XCTAssertEqual(
+            embeddedRouteProbeFallback(message: "正在连接", hasNodeOrStartupForState: true),
+            .inactive("正在连接")
+        )
+        XCTAssertEqual(
+            embeddedRouteProbeFallback(message: "已连接", hasNodeOrStartupForState: true),
+            .inactive("内嵌网络未就绪")
+        )
+    }
+
     func testManualEndpointNormalizationAndSavedConnectionLifecycle() throws {
         // 默认补齐 https://、大小写归一化、尾部斜杠剥离
         XCTAssertEqual(
