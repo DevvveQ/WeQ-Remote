@@ -160,7 +160,7 @@ struct RemoteView: View {
                    model.health.warning == .connection || model.failure?.kind == .connection || (model.webSession != nil && !model.connected) {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("当前已固定地址（\(preferred.absoluteString)），无法自动切换或局域网发现。连不上时可切回自动选路或更换地址。")
+                            Text("当前已固定地址（\(preferred.absoluteString)），连不上时不会自动切换或搜索局域网。可切回自动选路或更换地址。")
                                 .font(.subheadline)
                                 .foregroundStyle(Color(uiColor: .systemRed))
                             Button("切回自动选路") {
@@ -283,7 +283,7 @@ struct RemoteView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("自动（并发探测，推荐）")
                             Text(preferred == nil && !model.connected
-                                ? "同时探测局域网与 Tailscale；点击可立即重新选路"
+                                ? "同时探测局域网与 Tailscale，点击可立即重新选路"
                                 : "同时探测局域网与 Tailscale，使用最先响应的地址")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
@@ -293,7 +293,7 @@ struct RemoteView: View {
                 }
                 .disabled(model.switchingRoute || model.pairingInProgress)
             } footer: {
-                Text("手动固定某条地址后，连不上时不会自动回退到其他线路，可随时切回自动。")
+                Text("固定单条地址后，连不上时不会自动切换，可随时切回自动。")
             }
             Section {
                 ForEach(model.availableEndpoints, id: \.self) { url in
@@ -368,8 +368,8 @@ struct RemoteView: View {
                 Text("已保存地址")
             } footer: {
                 Text(hasManual
-                    ? "点击单条地址将固定连接（不自动回退）；仅重连请点上方「自动」。左滑或长按手动添加的地址可移除。"
-                    : "点击单条地址将固定连接（不自动回退）；仅重连请点上方「自动」。")
+                    ? "点击单条地址会固定连接，仅重连请点上方「自动」。左滑或长按手动添加的地址可移除。"
+                    : "点击单条地址会固定连接，仅重连请点上方「自动」。")
             }
             Section {
                 Button {
@@ -391,7 +391,7 @@ struct RemoteView: View {
                 }
                 .disabled(model.probingRoutes || model.switchingRoute || model.pairingInProgress || model.availableEndpoints.isEmpty)
             } footer: {
-                Text("「刷新并探测」会并发测速已有地址、同步电脑最新上报列表，并扫描同局域网内的新地址。")
+                Text("「刷新并探测」会并发测速已有地址、同步电脑最新地址列表，并扫描同局域网内的新地址。")
             }
         }
         .navigationTitle("连接方式与地址")
@@ -406,10 +406,10 @@ struct RemoteView: View {
         let placeholder = hasFingerprint ? "例如 192.168.1.8:7691" : "例如 http://100.64.0.1:7691"
         let hint: String = {
             if hasFingerprint && canUseEmbedded {
-                return "支持局域网私有 IPv4 或 Tailscale 地址，省略协议默认 https://；内嵌 Tailscale 请以 http:// 开头。将复用当前电脑的证书指纹与授权。"
+                return "支持局域网私有 IPv4 或 Tailscale 地址，省略协议默认 https://，内嵌 Tailscale 请以 http:// 开头。会复用当前电脑的证书指纹与授权。"
             }
             if hasFingerprint {
-                return "支持局域网私有 IPv4 或系统 Tailscale 地址，省略协议默认 https://。将复用当前电脑的证书指纹与授权。"
+                return "支持局域网私有 IPv4 或系统 Tailscale 地址，省略协议默认 https://。会复用当前电脑的证书指纹与授权。"
             }
             return "当前为旧版内嵌配对，仅支持 http://100.64.x.x:端口 地址。"
         }()

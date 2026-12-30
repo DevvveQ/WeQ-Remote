@@ -1191,7 +1191,7 @@ public final class MainActivity extends Activity {
             String hintText = routeSwitchError != null ? routeSwitchError
                 : switchingRoute ? (lanDiscovering ? "正在局域网查找电脑…" : "正在切换连接…")
                 : routeRefreshNotice != null ? routeRefreshNotice
-                : "默认自动并发探测。点「刷新并探测」可同步电脑最新地址并扫描局域网新地址；点击单条地址将固定连接，不自动回退；仅重连请点「自动」。";
+                : "默认自动探测局域网与 Tailscale。点「刷新并探测」可测速、同步电脑最新地址并搜索局域网新地址。";
             TextView hint = text(hintText, 13);
             hint.setTextColor(routeSwitchError != null ? Color.rgb(198, 40, 40)
                 : switchingRoute ? Color.GRAY
@@ -1228,7 +1228,7 @@ public final class MainActivity extends Activity {
                 });
             content.addView(autoBtn, new LinearLayout.LayoutParams(-1, -2));
 
-            TextView pinHint = text("点击下方单条地址将固定连接，不自动回退；仅重连请点上方「自动」", 12);
+            TextView pinHint = text("点击下方单条地址会固定连接，连不上时不会自动切换。仅重连请点上方「自动」。", 12);
             pinHint.setTextColor(Color.GRAY);
             LinearLayout.LayoutParams pinHintParams = new LinearLayout.LayoutParams(-1, -2);
             pinHintParams.topMargin = dp(8);
@@ -1318,9 +1318,9 @@ public final class MainActivity extends Activity {
         content.addView(input, new LinearLayout.LayoutParams(-1, -2));
 
         String guide = hasPin && canEmbed
-            ? "支持局域网私有 IPv4 或 Tailscale 地址，省略协议默认 https://；内嵌 Tailscale 请以 http:// 开头。将复用当前电脑的证书指纹与授权。"
+            ? "支持局域网私有 IPv4 或 Tailscale 地址，省略协议默认 https://，内嵌 Tailscale 请以 http:// 开头。会复用当前电脑的证书指纹与授权。"
             : hasPin
-                ? "支持局域网私有 IPv4 或系统 Tailscale 地址，省略协议默认 https://。将复用当前电脑的证书指纹与授权。"
+                ? "支持局域网私有 IPv4 或系统 Tailscale 地址，省略协议默认 https://。会复用当前电脑的证书指纹与授权。"
                 : "当前为旧版内嵌配对，仅支持 http://100.64.x.x:端口 地址。";
         TextView hint = text(guide, 12);
         hint.setTextColor(Color.GRAY);
@@ -1736,7 +1736,7 @@ public final class MainActivity extends Activity {
                     routeRefreshNoticeWarning = true;
                     routeRefreshNotice = finalDiscoveryStatus == LanDiscovery.DiscoveryStatus.NO_WIFI
                         ? "当前未连接 Wi-Fi，无法扫描局域网地址"
-                        : "未探测到可用地址，请确认电脑 WeQ 在线、与手机同局域网，或手动添加地址";
+                        : "未探测到可用地址，请确认电脑上的 WeQ 在线且与手机在同一局域网，或手动添加地址。";
                 } else {
                     routeRefreshNotice = null;
                 }
@@ -2423,7 +2423,7 @@ public final class MainActivity extends Activity {
             }
             claim(link);
         } catch (Exception e) { showFailure(updating ? FailureKind.VERIFICATION : FailureKind.PAIRING,
-            "配对链接无效或已过期，请重新生成；旧版邀请需先连接网络。"); }
+            "配对链接无效或已过期，请重新生成。旧版邀请需先连接电脑所在网络。"); }
     }
     private void beginRoute() {
         if (webGateway == null || !restoring) { stopNetwork(true); return; }

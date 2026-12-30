@@ -4,7 +4,7 @@
 
 ## 邀请版本
 
-邀请使用 `weq-remote://pair`，主 URL 无用户名、密码、端口、路径或 fragment。只有 v4 可重复传 `endpoint`，各地址必须不同。客户端拒绝未知与重复的其他字段。
+邀请使用 `weq-remote://pair`，主 URL 不含端口、路径、fragment 及用户信息。只有 v4 可重复传 `endpoint`，各地址必须不同。客户端拒绝未知与重复的其他字段。
 
 | `v` | 字段 | 入口 |
 | --- | --- | --- |
@@ -21,7 +21,7 @@
 2. 配对请求提交 `invitation`、设备 `name`、随机令牌的 SHA-256 `tokenHash` 和所需权限（完整 Web 使用 `scope: web:access`）。响应为 `id, code, expiresAt`。
 3. 手机以原始令牌作为 Bearer 查询 `GET /v1/pair/:id`，读取 `id, approved, scope`，由电脑明确批准。切到后台暂停轮询，不丢弃内存中的申请；回前台使用同一申请和令牌继续查询，不重发配对请求。即使回来时确认时限已过，也会查询一次，取回电脑在时限内保存的批准。临时连不上时可在有效期内继续查询，v4 换入口时仍用 hello 探测。授权拒绝、协议不兼容、未获批准且过期或取消会结束配对。
 
-v4 保存全部入口及公共指纹。默认「自动」模式下，局域网、系统 Tailscale 和已配置的内嵌 Tailscale 并发探测，首个成功结果胜出并取消其余探测。同类 HTTPS 备用地址按 150 毫秒错峰，内嵌 HTTP 共用一个 worker。用户也可在「连接方式与地址」中查看全部已保存地址、执行「刷新并探测」（并发探测现有地址耗时、将任意鉴权成功返回的 `connectionRoutes` 顺手同步到本地列表，并并行触发一次短窗口局域网 mDNS 发现验证新地址；不启动新的内嵌节点）、手动添加或移除自定义地址（最多 8 条，复用既有私有 IPv4／CGNAT 地址校验、证书指纹与内嵌权限约束，并在电脑刷新上报地址时独立保留），或为当前电脑严格固定某个地址（`preferredEndpoint`）；固定后连接失败不静默回退到其他线路，电脑更新地址快照也不清空该偏好，仅在重新扫码且新邀请与保留的手动列表均不再包含该地址，或移除了已固定的手动地址时恢复自动。含新 Key 的二维码先完成入网，再选路。401、协议不兼容或主动取消终止当前选择。单个地址的证书失败允许其他候选继续完成校验。恢复已授权连接时直接复用选路取得的鉴权状态。为已保存电脑重新扫码时，复用令牌验证新地址与指纹，成功后才替换。旧连接资料在失败或停止时保留。
+v4 保存全部入口及公共指纹。默认「自动」模式下，局域网、系统 Tailscale 和已配置的内嵌 Tailscale 并发探测，首个成功结果胜出并取消其余探测。同类 HTTPS 备用地址按 150 毫秒错峰，内嵌 HTTP 共用一个 worker。用户也可在「连接方式与地址」中查看全部已保存地址，并执行「刷新并探测」：并发测速现有地址、将任意鉴权成功返回的 `connectionRoutes` 同步到本地列表，同时触发一次短窗口局域网 mDNS 发现以验证新地址，但不启动新的内嵌节点。此外支持手动添加或移除自定义地址（最多 8 条，复用既有私有 IPv4／CGNAT 地址校验、证书指纹与内嵌权限约束，电脑刷新上报地址时独立保留），也可为当前电脑严格固定单个地址（`preferredEndpoint`）。固定后连接失败不静默回退到其他线路，电脑更新地址快照也不清空该偏好，仅在重新扫码且新邀请与保留的手动列表均不再包含该地址，或移除了已固定的手动地址时恢复自动。含新 Key 的二维码先完成入网，再选路。401、协议不兼容或主动取消终止当前选择。单个地址的证书失败允许其他候选继续完成校验。恢复已授权连接时直接复用选路取得的鉴权状态。为已保存电脑重新扫码时，复用令牌验证新地址与指纹，成功后才替换。旧连接资料在失败或停止时保留。
 
 ### 局域网 mDNS 自动发现
 
@@ -44,7 +44,7 @@ v4 保存全部入口及公共指纹。默认「自动」模式下，局域网�
 
 手机仅在状态请求鉴权成功后同步入口。已知证书指纹必须匹配，旧版内嵌连接可从已鉴权的状态补齐指纹。成功连接的地址可继续使用，其余地址按电脑返回的快照更新。手机仅在配对资料包含内嵌入口时使用内嵌线路。旧电脑省略字段时保留原地址。
 
-配对及状态等原生请求可带 `X-WeQ-Device`，即 UTF-8 JSON 的标准 Base64（含 padding）。头值最多 2048 字符，字段为 `platform`（`ios` 或 `android`）和非空字符串 `model`、`osVersion`、`appVersion`、`appBuild`（每项最多 128 字符）。iOS 上报 uname，Android 上报厂商和型号。新电脑批准时保存，后续随授权请求更新。旧电脑忽略，缺失或无效资料不影响鉴权。电脑以最近 45 秒有授权请求显示「近期活跃」，网络类别按实际转发来源判断。
+配对及状态等原生请求可带 `X-WeQ-Device`，即 UTF-8 JSON 的标准 Base64（含 padding）。头值最多 2048 字符，字段为 `platform`（`ios` 或 `android`）以及四个非空字符串字段（`model`、`osVersion`、`appVersion` 与 `appBuild`，每项最多 128 字符）。iOS 上报 uname，Android 上报厂商和型号。新电脑批准时保存，后续随授权请求更新。旧电脑忽略，缺失或无效资料不影响鉴权。电脑以最近 45 秒有授权请求显示「近期活跃」，网络类别按实际转发来源判断。
 
 Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由电脑鉴权。电脑撤销后旧凭据失效，手机收到 401 后按撤销流程退出并清理凭据及缓存。旧应用标识的安装需重新配对，见[迁移记录](../MIGRATION.md)。
 
@@ -65,7 +65,7 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 | `window.weqRemoteWindowLayout` | iOS 可选快照 `{width,height,topLeft:{width,height},topRight:{width,height}}`。几何变化发送 `weq-remote-window-layout`。iPadOS 26 起取物理左右的窗口角部占位（可能含圆角）。有占位时首屏显示前同步并等待两帧，网页只避让相交操作区。 |
 | `window.weqRemoteKeyboard` | 原生软键盘状态 `{phase,height,target,durationMs,easing,safeBottom?}`，`phase` 为 `start`、`progress`、`end` 或 `settle`，变化发送 `weq-remote-keyboard`。新版网页通过 iOS `weqKeyboard` 消息（`'managed'`/`'unmanaged'`）或 Android `weqRemoteLinks.keyboardManaged(boolean)`（能力检测 `supportsNativeKeyboard()`）声明接管后，iOS 抑制 `scrollView.contentOffset` 自动整页偏移并下发 UIKit 动画时长曲线，Android API 30+ 经 `WindowInsetsAnimation.Callback` 逐帧下发并消费 `ime` inset。旧网页保留原路径兼容（Android 旧内核 `< 136` 仍同步按帧动画 `paddingBottom` 并消费 `ime`）。 |
 
-原生连接菜单提供详情、立即检查、重新连接、断开和启动时自动连接。断开保留授权并暂停本次自动恢复。首页删除仅移除手机保存的电脑，电脑侧授权单独撤销。软件更新从 GitHub 发布目录按本机测试版偏好筛选版本，通过加速源读取对应标签的 `SHA256SUMS`，核对版本及平台后给出下载和备用源。省流量时跳过取样测速，测速失败按已验证的清单延迟排序。系统浏览器承接下载，安装及完整包校验由用户操作。
+原生连接菜单提供连接详情、立即检查、重新连接与断开，以及启动时自动连接开关。断开保留授权并暂停本次自动恢复。首页删除仅移除手机保存的电脑，电脑侧授权单独撤销。软件更新从 GitHub 发布目录按本机测试版偏好筛选版本，通过加速源读取对应标签的 `SHA256SUMS`，核对版本及平台后给出下载和备用源。省流量时跳过取样测速，测速失败按已验证的清单延迟排序。系统浏览器承接下载，安装及完整包校验由用户操作。
 
 ### 连接检测
 
@@ -84,7 +84,7 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 「Remote 直连 QQ 服务器」沿用电脑上的共享设置。省流量限制生效、电脑已有文件或版本不支持时，沿用原媒体与下载流程。现有缩略图桥保留 2 MiB 上限。
 
 - 新版手机本机网关对聊天图片、视频、闪照（`/_media/flashpic`）、空间／群相册（`/_media/album`）以及原件语音（`/_media/ptt?format=raw`）GET 加 `X-WeQ-Direct: 1`；普通 WAV 语音播放不协商。电脑查缓存后可返回不缓存的 `application/x-weq-direct+json`，含 `kind`（`image`、`video`、`voice`）和临时 `url`。网关只向网页提供媒体正文，闪照不落手机磁盘缓存，视频按原请求核对单段 Range 与 206 并补齐 `Accept-Ranges: bytes`，语音按 `#!SILK_V3` 文件头（允许单字节标志位）校验并转为 `application/octet-stream`。取件或首段校验失败时去掉协商头重试电脑一次。已开始播放后中断需要重新加载。
-- 保存前网页用同源 HEAD `/_weq-remote-local/direct` 探测，只有 204 且带 `X-WeQ-Direct: 1` 才向电脑取链；第二批来源（闪照、相册、SILK 语音原件、`grouptalk.c2c.qq.com` 私聊文件）另要求响应头 `X-WeQ-Direct-Version: 2`（旧网关缺省按 1 处理）。POST 同一路径，JSON 包含 `kind`（`image`、`video`、`file`、`flash`、`voice`）、`name`、`url` 和可选字节数 `size`。仅接受指定 QQ HTTPS 下载域名与路径（含闪照双斜杠 `c2cpicdw.qpic.cn/offpic_new//.../{0,198,720}`、相册图片/视频域名、以及 `grouptalk.c2c.qq.com/qqdownloadftnv5` 含 `rkey` 与 `isthumb=0` 的私聊文件），不转发网页凭据、不跟随跳转。要求正数 Content-Length，图片和语音上限 64 MiB，其余 4 GiB。未支持的节点、未知长度和校验失败交回电脑。
+- 保存前网页用同源 HEAD `/_weq-remote-local/direct` 探测，只有 204 且带 `X-WeQ-Direct: 1` 才向电脑取链；第二批来源（闪照、相册与 SILK 语音原件，以及 `grouptalk.c2c.qq.com` 私聊文件）另要求响应头 `X-WeQ-Direct-Version: 2`（旧网关缺省按 1 处理）。POST 同一路径，JSON 包含 `kind`（取值为 `image` / `video` / `file` / `flash` / `voice`）、`name`、`url` 和可选字节数 `size`。仅接受指定 QQ HTTPS 下载域名与路径（含闪照双斜杠 `c2cpicdw.qpic.cn/offpic_new//.../{0,198,720}`、相册图片/视频域名、以及 `grouptalk.c2c.qq.com/qqdownloadftnv5` 含 `rkey` 与 `isthumb=0` 的私聊文件），不转发网页凭据、不跟随跳转。要求正数 Content-Length，图片和语音上限 64 MiB，其余 4 GiB。未支持的节点、未知长度和校验失败交回电脑。
 - 网关流式写入临时文件，完整后返回 `{id,name}`。同一连接最多三项准备中或待领取文件，五分钟内凭 32 位小写十六进制 ID 在 `/_weq-remote-local/direct/<id>` 取一次。iOS 沿用系统分享，Android 由 `weqRemoteLinks.saveDirectFile(id,name)` 先选位置再取件，取消时 DELETE 释放。断开时清理。直连成功不建立电脑导出任务，系统选择器打开不等于已保存。
 
 ### HTTP 页面设备采集
@@ -92,8 +92,8 @@ Web 使用 `weq_remote` HttpOnly Cookie 或 Bearer，HTTP 与 `/trpc-ws` 均由�
 iOS 在当前 HTTP 主文档提供 `window.weqRemoteMedia`，HTTPS 继续用 `getUserMedia`。
 
 - `start({id,audio?:true,video?:{width,height,fps,facingMode?}})` 开始，`stop(id)` 结束。`id` 为最多 64 个 ASCII 字母、数字或连字符。`facingMode` 为 `user` 或 `environment`。最多四项订阅，视频至多 640×480、15 fps。音频和同配置视频可复用采集源，冲突配置报错。
-- `weq-remote-media` 事件以 `detail.id` 对应请求，`type` 为 `ready`、`audio`、`video`、`error` 或 `ended`。音频为 `{sampleRate:16000,channels:1,pcmBase64}`，每包 20 ms 小端 Int16 PCM。视频为 `{width,height,rgbaBase64,timestampMs}`，逐行紧凑 RGBA8888。错误携带 `message`。
-- 最多等待一帧视频。音频交付过慢时结束对应采集。权限变化、重载、退后台、系统中断、断开及销毁会结束相关订阅。需手机 App 与电脑网页配套更新。
+- `weq-remote-media` 事件以 `detail.id` 对应请求，`type` 取值为 `ready` / `audio` / `video` / `error` / `ended`。音频为 `{sampleRate:16000,channels:1,pcmBase64}`，每包 20 ms 小端 Int16 PCM。视频为 `{width,height,rgbaBase64,timestampMs}`，逐行紧凑 RGBA8888。错误携带 `message`。
+- 最多等待一帧视频。音频交付过慢时结束对应采集。遇到权限变化、页面重载或退到后台，以及系统中断、断开和销毁时，会结束相关订阅。需手机 App 与电脑网页配套更新。
 
 ## 手机本机 Web 启动
 
@@ -103,7 +103,7 @@ iOS 在当前 HTTP 主文档提供 `window.weqRemoteMedia`，HTTPS 继续用 `ge
 - **邮件正文。** iOS 允许当前电脑网页的主框架加载 `about:srcdoc` 子框架，以显示 QQ 邮箱的隔离正文。网络子页面和外部资源仍按原策略处理。
 - **在线启动。** 首页「连接」与菜单「重新连接」走同一流程。状态带 `webAccountEntry: true` 时打开 `/_weq/connect`。新版手机网关在本机提供这张轻量入口页，旧手机壳仍可从电脑取得。入口从同一环回来源读取上次打开的账号，交由电脑确认账号或展示账号选择。缺少能力标记时沿用 `/`。
 - **同版本工作区。** 鉴权收到的 `webRelease` 匹配已发布的本机网页时，手机网关在恢复上次账号的请求附上 `X-WeQ-Cached-Workspace: <摘要>`。电脑确认设备可访问目标账号、账号窗口仍打开且该窗口已知的网页版本一致后，在其 `303` 响应回传同一摘要。网关仅对这次重定向的工作区文档使用本机 HTML，业务请求沿用电脑鉴权。旧电脑、摘要尚未就绪或不匹配、缓存文件不可用时继续请求电脑的文档。
-- **缓存直开。** 首页根据本机已发布 HTML 提供入口，仅启动环回代理，未附加电脑路线，也不会自动重连。离线工作区使用已保存的账号、数据源和启动设置。后台用 `startup.snapshot` 核对账号与数据源，确认前业务 RPC 等待连接。核验失败保留已有数据。撤销、主动退出账号、启用隐私模式或应用锁会结束对应缓存启动资格。无完整网页或无缓存工作区时沿用在线启动。
+- **缓存直开。** 首页根据本机已发布 HTML 提供入口，仅启动环回代理，未附加电脑路线，也不会自动重连。离线工作区使用已保存的账号、数据源和启动设置。后台用 `startup.snapshot` 核对账号与数据源，确认前业务 RPC 等待连接。核对失败保留已有数据。撤销、主动退出账号、启用隐私模式或应用锁会结束对应缓存启动资格。无完整网页或无缓存工作区时沿用在线启动。
 - **准备离线包。** 以 `webRelease` 核对 HTML 摘要，通过 `weq-offline-code` 准备按需模块及打包静态资源。旧电脑和开发版兼容 `weq-offline-bundle` 或 `weq-startup-resources`。首次无完整包且 `waitForWorkspace: true` 时，进入账号后通过本机查询参数 `workspace=1` 启动准备。相同构建无需重新取 HTML 或分包。旧电脑可用 ETag `weq-release-<HTML SHA-256>` 检查。资源齐备后原子发布候选，失败保留已发布包。
 - **资源复用。** 同一授权和选路下，前台与后台共用同编码、可缓存的哈希分包，WebView 流式读取，完整响应才可发布。打包开发版的 private immutable 分包仅在当前选路的内存中共享传输。Android 仅持久缓存公开、immutable 且带内容哈希的 JS/CSS，后台写盘，磁盘命中校验后复用内存副本。忘记电脑或撤销时取消待写缓存并清理文件。Android HTTPS 可协商 HTTP/2，兼容 HTTP/1.1。
 - **版本提醒。** 本机 `/_weq-remote-local/release?notice=1` 在页面使用本地缓存版本时返回备好的候选，直连电脑在线页面（尚未绑定本地版本）时返回空串。省略该参数时返回当前使用版本。`since=<已知版本>` 在版本相同时最多等待 15 秒，页面关闭时取消。候选由用户重载启用。兼容的 Vite 热更新在当前页面生效，需要整页重载时提示。
@@ -127,7 +127,7 @@ iOS 在当前 HTTP 主文档提供 `window.weqRemoteMedia`，HTTPS 继续用 `ge
 - **完成回执。** 电脑在资源标签之前记录 load／error，保存 `window.weqRemoteResourceLoads` 并发送 `weq-remote-resource-load`。手机用回执与 Resource Timing 补读早到资源，按已完成资源的清单权重显示百分比和项数，缓存命中计入权重，失败与重复回执不增加完成量。更新在 100 毫秒内合并。圆环到 100% 后保留至页面就绪或进入其他终态。阶段标题沿用网页报告，新导航清零。
 - **来源字段。** 本地资源桥提供 `{completed,total,loadedBytes,totalBytes}` 及可选的 `{downloadedBytes,cachedBytes,unknownBytes}`。下载量只累计确认来自网络且已完成的资源响应 `encodedBodySize`。同一 timing 不重复累计。缓存和未知字节是内部权重，旧回执无来源时只显示进度。全缓存提示要求 `completed=total`、`downloadedBytes=0`、`cachedBytes=totalBytes`、`unknownBytes=0`，此时折叠明细。
 - **来源判定。** 结合资源的 `deliveryType`、传输／响应体字段与 304 校验结果。Android 环回响应通过 `Server-Timing: weq-remote-source;desc="cache"` 或 `desc="network"` 标记上游来源。标签不进入原生缓存副本，浏览器缓存命中优先。WebKit 空指标须同时满足真实 load 成功、无 Service Worker、同源、`fetchStart=requestStart>0`、`responseStart=0`、`responseEnd>=fetchStart` 和三项尺寸全零，才计内存复用。跨源、重定向或缺少 timing 时不推断来源。
-- **计量范围。** 下载字节覆盖已确认的代码资源响应体，部分 WebKit 还包含 HTTP/1.1 分块开销。HTML、API、媒体、HTTP 头和 TLS 不计。旧电脑缺少清单时用不定进度。逐模块热更新可通过 `window.weqRemoteDevelopmentResources` 保存 `{completed,downloadedBytes,cached,unknown}`，其中 `cached` 与 `unknown` 为项数。iOS 用 `weqDevelopmentResources.postMessage`，Android 用 `weqRemoteLinks.developmentResources`（JSON 字符串），旧壳沿用字符串提示。
+- **计量范围。** 下载字节覆盖已确认的代码资源响应体，部分 WebKit 还包含 HTTP/1.1 分块开销。HTML、API 与媒体正文，以及 HTTP 头和 TLS 开销均不计入。旧电脑缺少清单时用不定进度。逐模块热更新可通过 `window.weqRemoteDevelopmentResources` 保存 `{completed,downloadedBytes,cached,unknown}`，其中 `cached` 与 `unknown` 为项数。iOS 用 `weqDevelopmentResources.postMessage`，Android 用 `weqRemoteLinks.developmentResources`（JSON 字符串），旧壳沿用字符串提示。
 
 用 [资源来源夹具](../scripts/check-web-resource-timing.mjs)从回环服务器独立计数，复核冷加载、无变化、小文件变化和分块响应。运行 `node scripts/check-web-resource-timing.mjs`，复用已安装的 Playwright，可用 `WEQ_PLAYWRIGHT_IMPORT`、`WEQ_CHROMIUM_EXECUTABLE`、`WEQ_WEBKIT_EXECUTABLE` 指定模块或浏览器。
 

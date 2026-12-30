@@ -460,7 +460,7 @@ final class RemoteModel: ObservableObject {
         var discoveredVerified = false
         if !extraCandidates.isEmpty {
             routeRefreshNotice = RouteRefreshNotice(
-                discoveredNew.isEmpty ? "电脑上报了新地址，正在验证…" : "发现局域网新地址，正在验证…",
+                discoveredNew.isEmpty ? "已获取电脑新地址，正在验证…" : "发现局域网新地址，正在验证…",
                 kind: .progress
             )
             let extraResults = await withTaskGroup(of: (URL, RouteProbeState, RemoteConnectionRoutes?).self, returning: [(URL, RouteProbeState, RemoteConnectionRoutes?)].self) { group in

@@ -61,7 +61,7 @@ final class Invitation {
         String host = endpoint.getHost();
         if (!(direct ? "https" : "http").equals(endpoint.getScheme()) || endpoint.getUserInfo() != null || endpoint.getPort() < 1 || endpoint.getPort() > 65535 || !"".equals(endpoint.getPath()) || endpoint.getRawQuery() != null || endpoint.getFragment() != null || host == null) throw new IllegalArgumentException("电脑地址无效");
         String[] parts = host.split("\\.", -1);
-        if (parts.length != 4) throw new IllegalArgumentException("只允许 TS 网络地址");
+        if (parts.length != 4) throw new IllegalArgumentException(direct ? "只允许局域网或 Tailscale 网络地址" : "只允许 Tailscale 网络地址");
         int[] octets = new int[4];
         for (int i = 0; i < 4; i++) {
             octets[i] = Integer.parseInt(parts[i]);
@@ -69,7 +69,7 @@ final class Invitation {
         }
         boolean tailnet = octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127;
         boolean lan = octets[0] == 10 || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] == 192 && octets[1] == 168);
-        if (!tailnet && !(direct && lan)) throw new IllegalArgumentException("只允许局域网或 TS 网络地址");
+        if (!tailnet && !(direct && lan)) throw new IllegalArgumentException("只允许局域网或 Tailscale 网络地址");
     }
 
     static boolean isDirectEndpoint(String address) {

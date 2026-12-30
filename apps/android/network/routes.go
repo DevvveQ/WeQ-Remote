@@ -348,7 +348,7 @@ func probeSingleRoute(n *Network, stateDir, endpoint, fingerprint, token string,
 	} else if isDirect {
 		client, err = NewDirectClient(endpoint, fingerprint)
 		if err != nil {
-			res.Error = "无法建立探测"
+			res.Error = "无法发起探测"
 			return res
 		}
 		owned = true

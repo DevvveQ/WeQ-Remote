@@ -270,7 +270,7 @@ struct EmbeddedNetworkStatusPresentation: Equatable {
 
 /// 将内嵌 Tailscale 的 BackendState 映射为界面展示。
 /// 当节点留在内存但已无活跃连接等待者（例如先前的并发选路已被取消）且后端尚未就绪时，
-/// 不继续停留为「正在连接」，而是如实展示「内嵌网络未就绪」。
+/// 不继续停留为「正在连接」，改显示「内嵌网络未就绪」。
 func embeddedNetworkStatusPresentation(backendState: String, activelyConnecting: Bool) -> EmbeddedNetworkStatusPresentation {
     switch backendState {
     case "Running":

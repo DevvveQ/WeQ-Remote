@@ -2,7 +2,7 @@
 
 ## 日常 CI
 
-[CI 工作流](../.github/workflows/ci.yml)在 push、pull request 和手动触发时运行。检查包括 Python 仓库与构建辅助测试、Java 协议及二维码往返、Go 模块校验／vet／竞态、工作流校验以及 Swift 宿主机测试。Swift 宿主机测试无需签名、TailscaleKit 或模拟器。完整 App 和设备联调按 [iOS](../apps/ios/README.md#验证)／[Android](../apps/android/README.md#验证)说明执行。
+[CI 工作流](../.github/workflows/ci.yml)在 push、pull request 和手动触发时运行。检查覆盖 Python 仓库与构建辅助测试、Java 协议及二维码往返，以及 Go 模块校验／vet／竞态、工作流校验和 Swift 宿主机测试。Swift 宿主机测试无需签名、TailscaleKit 或模拟器。完整 App 和设备联调按 [iOS](../apps/ios/README.md#验证)／[Android](../apps/android/README.md#验证)说明执行。
 
 ## 手动构建安装包
 
