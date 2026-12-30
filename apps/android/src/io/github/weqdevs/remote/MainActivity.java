@@ -172,6 +172,14 @@ public final class MainActivity extends Activity {
     private boolean syncComputerThemeAccent;
     private String localThemeAccent, computerThemeAccent;
     private volatile String webThemeAccent = "";
+    private volatile int pageZoomPercent = PageZoom.DEFAULT_PERCENT;
+    private View zoomOverlay;
+    private int zoomDraftPercent = PageZoom.DEFAULT_PERCENT;
+    private boolean zoomHasUncommitted;
+    private long lastZoomApplyAt;
+    private Runnable pendingZoomApply;
+    private volatile int lastWebWidthPx;
+    private volatile float displayDensity = 1f;
     private String webThemeMode;
     private Runnable repaintHomeTheme, repaintThemeSettings;
     private boolean webLoaded;
@@ -334,6 +342,9 @@ public final class MainActivity extends Activity {
         syncComputerThemeAccent = getPreferences(MODE_PRIVATE).getBoolean("syncComputerThemeAccent", true);
         localThemeAccent = ThemeAccent.preset(getPreferences(MODE_PRIVATE).getString("localThemeAccent", null));
         webThemeAccent = syncComputerThemeAccent ? "" : localThemeAccent;
+        pageZoomPercent = PageZoom.clamp(getPreferences(MODE_PRIVATE).getInt("pageZoomPercent", PageZoom.DEFAULT_PERCENT));
+        displayDensity = Math.max(0.1f, getResources().getDisplayMetrics().density);
+        lastWebWidthPx = getResources().getDisplayMetrics().widthPixels;
         buildUI();
         // 网页与连接页都铺满整屏；系统栏透明，连接页自己按 insets 留白。
         if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -409,11 +420,22 @@ public final class MainActivity extends Activity {
     }
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
+        displayDensity = Math.max(0.1f, getResources().getDisplayMetrics().density);
+        if (webView == null) lastWebWidthPx = getResources().getDisplayMetrics().widthPixels;
         // 旋转只重排当前界面，保留 WebView、原生选择器回调和在途下载。
         if (webThemeMode == null) applyWebThemeAppearance();
         getWindow().getDecorView().requestApplyInsets();
         if (webView != null) webView.requestApplyInsets();
         if (setupView != null) setupView.requestApplyInsets();
+        if (zoomOverlay != null && zoomOverlay.getLayoutParams() instanceof android.widget.FrameLayout.LayoutParams) {
+            android.widget.FrameLayout.LayoutParams lp = (android.widget.FrameLayout.LayoutParams) zoomOverlay.getLayoutParams();
+            int nextWidth = Math.min(Math.max(dp(260), getResources().getDisplayMetrics().widthPixels - dp(32)), dp(420));
+            if (lp.width != nextWidth) {
+                lp.width = nextWidth;
+                zoomOverlay.setLayoutParams(lp);
+            }
+            zoomOverlay.requestApplyInsets();
+        }
     }
     @Override protected void onDestroy() {
         stopNetwork(true);
@@ -828,6 +850,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showSetup() {
+        dismissZoomOverlay(true);
         setupView.animate().cancel();
         setupView.setAlpha(1f);
         if (setupView.getParent() == null)
@@ -1894,6 +1917,7 @@ public final class MainActivity extends Activity {
     }
     private void showDetailsMenu() {
         if (!visible || isFinishing() || isDestroyed() || !getWindow().getDecorView().isAttachedToWindow()) return;
+        dismissZoomOverlay(true);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(24), dp(12), dp(24), dp(8));
@@ -1975,6 +1999,7 @@ public final class MainActivity extends Activity {
             localCacheSettings.addRows(settingsGroup(content, "本机缓存", 16));
         }
         addThemeSettings(settingsGroup(content, "主题色", 16), menu);
+        addPageZoomSettings(settingsGroup(content, "界面缩放", 16), menu, insideWeb && webLoaded);
         LinearLayout updates = settingsGroup(content, "软件更新", 16);
         android.widget.Switch prerelease = new android.widget.Switch(this);
         prerelease.setText("检查测试版");
@@ -2099,6 +2124,261 @@ public final class MainActivity extends Activity {
         });
         menu.setOnDismissListener(dialog -> { if (repaintThemeSettings == repaint) repaintThemeSettings = null; });
         repaint.run();
+    }
+
+    String webPageZoomViewport() {
+        float density = Math.max(0.1f, displayDensity);
+        int widthPx = lastWebWidthPx;
+        return PageZoom.viewportContent(widthPx / density, pageZoomPercent, true);
+    }
+
+    private void setPageZoomPercent(int percent, boolean persist) {
+        int clamped = PageZoom.clamp(percent);
+        boolean changed = pageZoomPercent != clamped;
+        pageZoomPercent = clamped;
+        if (persist) {
+            zoomHasUncommitted = false;
+            getPreferences(MODE_PRIVATE).edit().putInt("pageZoomPercent", clamped).apply();
+        } else if (changed) {
+            zoomHasUncommitted = true;
+        }
+        if (changed) {
+            if (webFeatures != null) webFeatures.applyPageZoom(webPageZoomViewport());
+            if (webKeyboardManaged) {
+                webKeyboardEpoch++;
+                if (webShell != null) webShell.requestApplyInsets();
+            }
+        }
+    }
+
+    private void addPageZoomSettings(LinearLayout group, android.app.AlertDialog menu, boolean livePreview) {
+        if (livePreview) {
+            group.addView(button("调整缩放比例（" + PageZoom.label(pageZoomPercent) + "）", () -> {
+                menu.dismiss();
+                hideSoftKeyboard();
+                showZoomOverlay();
+            }));
+            return;
+        }
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView title = text("缩放比例", 15);
+        TextView valueText = text(PageZoom.label(pageZoomPercent), 15);
+        valueText.setTypeface(android.graphics.Typeface.MONOSPACE);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+        header.addView(valueText, new LinearLayout.LayoutParams(-2, -2));
+        group.addView(header, new LinearLayout.LayoutParams(-1, -2));
+
+        android.widget.SeekBar slider = new android.widget.SeekBar(this);
+        slider.setMax(PageZoom.MAX_PERCENT - PageZoom.MIN_PERCENT);
+        slider.setProgress(pageZoomPercent - PageZoom.MIN_PERCENT);
+        slider.setContentDescription("界面缩放比例");
+        slider.setProgressTintList(android.content.res.ColorStateList.valueOf(accentColor));
+        slider.setThumbTintList(android.content.res.ColorStateList.valueOf(accentColor));
+        LinearLayout.LayoutParams sliderParams = new LinearLayout.LayoutParams(-1, -2);
+        sliderParams.topMargin = dp(8);
+        group.addView(slider, sliderParams);
+
+        Button reset = button("还原默认（100%）", () -> {
+            slider.setProgress(PageZoom.DEFAULT_PERCENT - PageZoom.MIN_PERCENT);
+            valueText.setText(PageZoom.label(PageZoom.DEFAULT_PERCENT));
+            setPageZoomPercent(PageZoom.DEFAULT_PERCENT, true);
+        });
+        reset.setEnabled(pageZoomPercent != PageZoom.DEFAULT_PERCENT);
+        group.addView(reset);
+
+        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                int next = PageZoom.clamp(PageZoom.MIN_PERCENT + progress);
+                valueText.setText(PageZoom.label(next));
+                reset.setEnabled(next != PageZoom.DEFAULT_PERCENT);
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar seekBar) { }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar seekBar) {
+                int next = PageZoom.clamp(PageZoom.MIN_PERCENT + seekBar.getProgress());
+                setPageZoomPercent(next, true);
+            }
+        });
+    }
+
+    private void hideSoftKeyboard() {
+        android.view.inputmethod.InputMethodManager imm =
+            (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        View focus = getCurrentFocus();
+        if (focus == null) focus = webView != null ? webView : surface;
+        if (imm != null && focus != null) imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+    }
+
+    private void scheduleThrottledZoom(int next) {
+        long now = SystemClock.uptimeMillis();
+        long elapsed = now - lastZoomApplyAt;
+        if (elapsed >= 90L) {
+            if (pendingZoomApply != null) { main.removeCallbacks(pendingZoomApply); pendingZoomApply = null; }
+            lastZoomApplyAt = now;
+            setPageZoomPercent(next, false);
+            return;
+        }
+        long delay = Math.max(16L, 90L - elapsed);
+        if (pendingZoomApply != null) main.removeCallbacks(pendingZoomApply);
+        pendingZoomApply = () -> {
+            pendingZoomApply = null;
+            lastZoomApplyAt = SystemClock.uptimeMillis();
+            setPageZoomPercent(zoomDraftPercent, false);
+        };
+        main.postDelayed(pendingZoomApply, delay);
+    }
+
+    private void showZoomOverlay() {
+        if (surface == null || webView == null || !webLoaded || isFinishing() || isDestroyed()) return;
+        dismissZoomOverlay(false);
+        zoomDraftPercent = pageZoomPercent;
+        lastZoomApplyAt = 0L;
+
+        boolean dark = "dark".equals(webThemeMode)
+            || (webThemeMode == null && (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
+        int cardBg = dark ? Color.argb(242, 32, 36, 38) : Color.argb(245, 255, 255, 255);
+        int cardStroke = dark ? Color.argb(46, 255, 255, 255) : Color.argb(36, 0, 0, 0);
+        int ink = dark ? Color.rgb(236, 240, 240) : Color.rgb(24, 30, 31);
+        int muted = dark ? Color.rgb(166, 174, 176) : Color.rgb(104, 114, 116);
+        int accentFill = ThemeAccent.fill(themeAccent(), dark);
+        int readableAccent = ThemeAccent.readable(accentFill, dark);
+
+        GradientDrawable cardDrawable = new GradientDrawable();
+        cardDrawable.setColor(cardBg);
+        cardDrawable.setCornerRadius(dp(16));
+        cardDrawable.setStroke(Math.max(1, dp(1)), cardStroke);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(cardDrawable);
+        card.setElevation(dp(8));
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
+        card.setClickable(true);
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView title = text("界面缩放", 15);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(ink);
+        TextView valueText = text(PageZoom.label(zoomDraftPercent), 15);
+        valueText.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+        valueText.setTextColor(readableAccent);
+        LinearLayout.LayoutParams valParams = new LinearLayout.LayoutParams(-2, -2);
+        valParams.leftMargin = dp(8);
+        View spacer = new View(this);
+
+        TextView resetBtn = text("还原", 14);
+        resetBtn.setTextColor(zoomDraftPercent == PageZoom.DEFAULT_PERCENT ? muted : ink);
+        resetBtn.setEnabled(zoomDraftPercent != PageZoom.DEFAULT_PERCENT);
+        resetBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        resetBtn.setBackgroundResource(android.R.drawable.list_selector_background);
+
+        TextView doneBtn = text("完成", 14);
+        doneBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        doneBtn.setTextColor(readableAccent);
+        doneBtn.setPadding(dp(10), dp(6), dp(4), dp(6));
+        doneBtn.setBackgroundResource(android.R.drawable.list_selector_background);
+
+        topRow.addView(title, new LinearLayout.LayoutParams(-2, -2));
+        topRow.addView(valueText, valParams);
+        topRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        topRow.addView(resetBtn, new LinearLayout.LayoutParams(-2, -2));
+        topRow.addView(doneBtn, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout sliderRow = new LinearLayout(this);
+        sliderRow.setOrientation(LinearLayout.HORIZONTAL);
+        sliderRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
+        rowParams.topMargin = dp(8);
+        TextView minLabel = text(PageZoom.MIN_PERCENT + "%", 12);
+        minLabel.setTextColor(muted);
+        TextView maxLabel = text(PageZoom.MAX_PERCENT + "%", 12);
+        maxLabel.setTextColor(muted);
+        android.widget.SeekBar slider = new android.widget.SeekBar(this);
+        slider.setMax(PageZoom.MAX_PERCENT - PageZoom.MIN_PERCENT);
+        slider.setProgress(zoomDraftPercent - PageZoom.MIN_PERCENT);
+        slider.setContentDescription("界面缩放比例");
+        slider.setProgressTintList(android.content.res.ColorStateList.valueOf(accentFill));
+        slider.setThumbTintList(android.content.res.ColorStateList.valueOf(accentFill));
+        sliderRow.addView(minLabel, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams seekParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        seekParams.leftMargin = dp(6);
+        seekParams.rightMargin = dp(6);
+        sliderRow.addView(slider, seekParams);
+        sliderRow.addView(maxLabel, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(sliderRow, rowParams);
+
+        resetBtn.setOnClickListener(v -> {
+            zoomDraftPercent = PageZoom.DEFAULT_PERCENT;
+            slider.setProgress(PageZoom.DEFAULT_PERCENT - PageZoom.MIN_PERCENT);
+            valueText.setText(PageZoom.label(PageZoom.DEFAULT_PERCENT));
+            resetBtn.setEnabled(false);
+            resetBtn.setTextColor(muted);
+            if (pendingZoomApply != null) { main.removeCallbacks(pendingZoomApply); pendingZoomApply = null; }
+            lastZoomApplyAt = SystemClock.uptimeMillis();
+            setPageZoomPercent(PageZoom.DEFAULT_PERCENT, true);
+        });
+        doneBtn.setOnClickListener(v -> dismissZoomOverlay(true));
+        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                int next = PageZoom.clamp(PageZoom.MIN_PERCENT + progress);
+                zoomDraftPercent = next;
+                valueText.setText(PageZoom.label(next));
+                boolean isDefault = next == PageZoom.DEFAULT_PERCENT;
+                resetBtn.setEnabled(!isDefault);
+                resetBtn.setTextColor(isDefault ? muted : ink);
+                if (fromUser) scheduleThrottledZoom(next);
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar seekBar) { }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar seekBar) {
+                if (pendingZoomApply != null) { main.removeCallbacks(pendingZoomApply); pendingZoomApply = null; }
+                lastZoomApplyAt = SystemClock.uptimeMillis();
+                setPageZoomPercent(zoomDraftPercent, true);
+            }
+        });
+
+        int maxWidth = Math.min(Math.max(dp(260), getResources().getDisplayMetrics().widthPixels - dp(32)), dp(420));
+        android.widget.FrameLayout.LayoutParams overlayParams =
+            new android.widget.FrameLayout.LayoutParams(maxWidth, -2, android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        overlayParams.leftMargin = dp(16);
+        overlayParams.rightMargin = dp(16);
+        overlayParams.bottomMargin = dp(12);
+        card.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (view.getLayoutParams() instanceof android.widget.FrameLayout.LayoutParams) {
+                android.graphics.Rect bars = WindowInsetsHelper.contentInsets(insets);
+                android.widget.FrameLayout.LayoutParams lp = (android.widget.FrameLayout.LayoutParams) view.getLayoutParams();
+                int nextBottom = bars.bottom + dp(12);
+                if (lp.bottomMargin != nextBottom) {
+                    lp.bottomMargin = nextBottom;
+                    view.setLayoutParams(lp);
+                }
+            }
+            return insets;
+        });
+
+        zoomOverlay = card;
+        surface.addView(card, overlayParams);
+        card.requestApplyInsets();
+    }
+
+    private void dismissZoomOverlay(boolean commit) {
+        boolean hadPending = pendingZoomApply != null;
+        if (pendingZoomApply != null) {
+            main.removeCallbacks(pendingZoomApply);
+            pendingZoomApply = null;
+        }
+        if (commit && (hadPending || zoomHasUncommitted)) {
+            setPageZoomPercent(zoomDraftPercent, true);
+        } else if (!commit) {
+            zoomHasUncommitted = false;
+        }
+        if (zoomOverlay != null) {
+            if (surface != null) surface.removeView(zoomOverlay);
+            zoomOverlay = null;
+        }
     }
 
     private LinearLayout settingsGroup(LinearLayout content, String title, int topSpace) {
@@ -2918,7 +3198,24 @@ public final class MainActivity extends Activity {
                 localCacheSettings = new LocalCacheSettings(this, page, origin, localSecret);
                 android.webkit.WebSettings settings = webView.getSettings();
                 settings.setJavaScriptEnabled(true); settings.setDomStorageEnabled(true);
+                settings.setUseWideViewPort(true);
+                settings.setLoadWithOverviewMode(true);
+                settings.setSupportZoom(false);
+                settings.setBuiltInZoomControls(false);
+                settings.setDisplayZoomControls(false);
                 settings.setTextZoom(100);
+                lastWebWidthPx = surface != null && surface.getWidth() > 0
+                    ? surface.getWidth()
+                    : getResources().getDisplayMetrics().widthPixels;
+                webView.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                    int width = right - left;
+                    if (webView != page || width <= 0 || width == lastWebWidthPx) return;
+                    lastWebWidthPx = width;
+                    if (pageZoomPercent != PageZoom.DEFAULT_PERCENT && webFeatures != null) {
+                        webFeatures.applyPageZoom(webPageZoomViewport());
+                    }
+                    if (webKeyboardManaged && webShell != null) webShell.requestApplyInsets();
+                });
                 settings.setUserAgentString(settings.getUserAgentString() + " WeQRemote");
                 settings.setAllowFileAccess(false); settings.setAllowContentAccess(false);
                 settings.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW);
@@ -2929,6 +3226,7 @@ public final class MainActivity extends Activity {
                     private boolean allowed(Uri url) { return url != null && "http".equals(url.getScheme()) && "127.0.0.1".equals(url.getHost()) && url.getPort() == originPort; }
                     @Override public void onPageStarted(android.webkit.WebView view, String url, android.graphics.Bitmap icon) {
                         if (webView != page) return;
+                        dismissZoomOverlay(true);
                         boolean wasLoaded = webLoaded;
                         boolean delayOverlay = wasLoaded || setupOverlayDelayed;
                         boolean keepDelay = (webLoaded && webMenuReady) || fallbackMenuDelayed;
@@ -3276,6 +3574,7 @@ public final class MainActivity extends Activity {
         WindowInsetsHelper.attachWebKeyboard(shell, insetWebView, new WindowInsetsHelper.KeyboardBridge() {
             @Override public boolean isManaged() { return webKeyboardManaged; }
             @Override public int managedEpoch() { return webKeyboardEpoch; }
+            @Override public double zoomScale() { return PageZoom.scale(pageZoomPercent); }
             @Override public void onKeyboard(String phase, double heightCss, double targetCss, double safeBottomCss) {
                 if (webFeatures != null) webFeatures.updateKeyboard(phase, heightCss, targetCss, safeBottomCss);
             }
@@ -3310,6 +3609,7 @@ public final class MainActivity extends Activity {
     }
 
     private void disposeWebPage(boolean rendererGone) {
+        dismissZoomOverlay(true);
         localCacheSettings = null;
         reloadingWebRelease = false;
         webStartupURL = null;
@@ -3325,6 +3625,7 @@ public final class MainActivity extends Activity {
         webViewNotice = null;
     }
     @Override public void onBackPressed() {
+        if (zoomOverlay != null) { dismissZoomOverlay(true); return; }
         if (webFeatures != null && webFeatures.exitFullscreen()) return;
         if (webView != null) {
             final android.webkit.WebView page = webView;

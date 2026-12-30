@@ -105,6 +105,7 @@ final class WebFeatures extends WebChromeClient {
             "if(typeof window.weqRemoteThemeAccent==='undefined'&&typeof links.themeAccent==='function'){" +
             "try{window.weqRemoteThemeAccent=links.themeAccent()||'';}catch(_){}" +
             "}" +
+            PageZoom.bootstrapViewportScript() +
             "function report(){var s=window.weqRemoteStartup;if(s)links.startup(s.state,s.message||'');}" +
             "if(!window.__weqStartupListener){window.__weqStartupListener=true;window.addEventListener('weq-remote-startup',report);}" +
             "report();" +
@@ -214,6 +215,9 @@ final class WebFeatures extends WebChromeClient {
         }
         @android.webkit.JavascriptInterface public String themeAccent() {
             return activity instanceof MainActivity ? ((MainActivity) activity).webThemeAccent() : "";
+        }
+        @android.webkit.JavascriptInterface public String pageZoomViewport() {
+            return activity instanceof MainActivity ? ((MainActivity) activity).webPageZoomViewport() : "";
         }
         @android.webkit.JavascriptInterface public void themeMode(String mode) {
             if (!"light".equals(mode) && !"dark".equals(mode)) return;
@@ -367,6 +371,10 @@ final class WebFeatures extends WebChromeClient {
         if (!closed && WebAccess.sameOrigin(origin, view.getUrl()))
             view.evaluateJavascript("window.dispatchEvent(new Event('weq-remote-theme-accent'));", null);
     }
+    void applyPageZoom(String viewportContent) {
+        if (!closed && WebAccess.sameOrigin(origin, view.getUrl()))
+            view.evaluateJavascript(PageZoom.applyViewportScript(viewportContent), null);
+    }
     void updateKeyboard(String phase, double heightCss, double targetCss, double safeBottomCss) {
         if (closed || !WebAccess.sameOrigin(origin, view.getUrl())) return;
         String safePhase = "start".equals(phase) || "progress".equals(phase) || "end".equals(phase) ? phase : "settle";
@@ -393,6 +401,9 @@ final class WebFeatures extends WebChromeClient {
         if (closed) return;
         observeStartup();
         injectShell();
+        if (activity instanceof MainActivity) {
+            applyPageZoom(((MainActivity) activity).webPageZoomViewport());
+        }
         view.evaluateJavascript("(function(){if(window.__weqRemoteLinks)return;window.__weqRemoteLinks=true;document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[download]');if(a&&a.href.indexOf('blob:')===0){e.preventDefault();weqRemoteLinks.downloadBlob(a.href,a.download||'download');}},true);var original=window.open;window.open=function(url,target,features){if(url&&url!=='about:blank'){try{var parsed=new URL(url,location.href);if(parsed.origin!==location.origin){weqRemoteLinks.open(parsed.href);return null;}}catch(e){return null;}}return original.call(window,url,target,features);};})()", null);
     }
 

@@ -327,4 +327,19 @@ final class WebContainerTests: XCTestCase {
         XCTAssertEqual(RemoteKeyboardController.keyboardEasing(curve: 3), "linear")
         XCTAssertEqual(RemoteKeyboardController.keyboardEasing(curve: 7), "cubic-bezier(0.25, 1, 0.5, 1)")
     }
+
+    @MainActor
+    func testPageZoomInitializesUpdatesAndClampsWKWebViewZoom() {
+        let session = RemoteWebSession(configuration: WKWebViewConfiguration(),
+                                       endpoint: URL(string: "https://192.168.1.8:7691")!,
+                                       pageZoomPercent: 85)
+        defer { session.close() }
+        XCTAssertEqual(session.view.pageZoom, 0.85, accuracy: 0.001)
+        session.updatePageZoomPercent(125)
+        XCTAssertEqual(session.view.pageZoom, 1.25, accuracy: 0.001)
+        session.updatePageZoomPercent(300)
+        XCTAssertEqual(session.view.pageZoom, 1.5, accuracy: 0.001)
+        session.updatePageZoomPercent(10)
+        XCTAssertEqual(session.view.pageZoom, 0.7, accuracy: 0.001)
+    }
 }

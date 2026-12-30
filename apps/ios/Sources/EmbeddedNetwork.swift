@@ -431,7 +431,7 @@ final class EmbeddedNetwork: ObservableObject {
         webRouteRevision = revision
     }
 
-    func webSession(token: String, endpoint: URL? = nil, fingerprint: String? = nil, release: String = "", accountEntry: Bool = false, themeAccent: String = "") async throws -> RemoteWebSession? {
+    func webSession(token: String, endpoint: URL? = nil, fingerprint: String? = nil, release: String = "", accountEntry: Bool = false, themeAccent: String = "", pageZoomPercent: Int = RemotePageZoom.defaultPercent) async throws -> RemoteWebSession? {
         let generation = revision
         let currentWebGeneration = webGeneration
         let localSecret = try DeviceCredential().token
@@ -463,7 +463,8 @@ final class EmbeddedNetwork: ObservableObject {
         let startupURL = endpoint != nil && accountEntry ? origin.appending(path: "_weq/connect") : origin
         let session = RemoteWebSession(configuration: configuration, endpoint: origin, startupURL: startupURL,
             networkCost: networkCost, businessCache: webDataStore.businessCache(token: token), imageGateway: handle,
-            localCache: RemoteLocalCache(origin: origin, cookie: cookie), themeAccent: themeAccent)
+            localCache: RemoteLocalCache(origin: origin, cookie: cookie), themeAccent: themeAccent,
+            pageZoomPercent: pageZoomPercent)
         session.view.load(URLRequest(url: startupURL))
         return session
     }

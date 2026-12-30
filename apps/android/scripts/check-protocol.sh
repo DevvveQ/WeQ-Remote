@@ -15,6 +15,7 @@ javac -encoding UTF-8 -cp "$ROOT/.build/deps/zxing-core-3.5.3.jar" -d "$ROOT/.bu
   "$ROOT/src/io/github/weqdevs/remote/ReleaseVersion.java" "$ROOT/tests/ReleaseVersionTest.java" \
   "$ROOT/src/io/github/weqdevs/remote/ReleaseManifest.java" \
   "$ROOT/src/io/github/weqdevs/remote/UpdateMirrors.java" "$ROOT/tests/UpdateMirrorsTest.java" \
+  "$ROOT/src/io/github/weqdevs/remote/PageZoom.java" "$ROOT/tests/PageZoomTest.java" \
   "$ROOT/src/io/github/weqdevs/remote/ReleaseCatalog.java"
 java -cp "$ROOT/.build/protocol-tests:$ROOT/.build/deps/zxing-core-3.5.3.jar" io.github.weqdevs.remote.InvitationTest
 java -cp "$ROOT/.build/protocol-tests" io.github.weqdevs.remote.LanDiscoveryTest
@@ -25,4 +26,5 @@ java -cp "$ROOT/.build/protocol-tests" io.github.weqdevs.remote.WebDownloadProgr
 java -cp "$ROOT/.build/protocol-tests" io.github.weqdevs.remote.ConnectionHealthTest
 java -cp "$ROOT/.build/protocol-tests" io.github.weqdevs.remote.ReleaseVersionTest
 java -cp "$ROOT/.build/protocol-tests" io.github.weqdevs.remote.UpdateMirrorsTest
+java -cp "$ROOT/.build/protocol-tests" io.github.weqdevs.remote.PageZoomTest
 java -cp "$ROOT/.build/protocol-tests" io.github.weqdevs.remote.NetworkCostTest

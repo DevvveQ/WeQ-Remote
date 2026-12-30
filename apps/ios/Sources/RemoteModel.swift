@@ -59,6 +59,7 @@ final class RemoteModel: ObservableObject {
     @Published private(set) var autoConnectOnLaunch = UserDefaults.standard.object(forKey: "autoConnectOnLaunch") as? Bool ?? true
     @Published private(set) var syncComputerThemeAccent = UserDefaults.standard.object(forKey: "syncComputerThemeAccent") as? Bool ?? true
     @Published private(set) var localThemeAccent = RemoteThemeAccent.preset(UserDefaults.standard.string(forKey: "localThemeAccent"))
+    @Published private(set) var pageZoomPercent = RemotePageZoom.clamped(UserDefaults.standard.object(forKey: "pageZoomPercent") as? Int ?? RemotePageZoom.defaultPercent)
     @Published private(set) var computerThemeAccent: String?
     var themeAccent: String { syncComputerThemeAccent ? (computerThemeAccent ?? localThemeAccent) : localThemeAccent }
     private var webThemeAccent: String { syncComputerThemeAccent ? "" : localThemeAccent }
@@ -70,6 +71,7 @@ final class RemoteModel: ObservableObject {
     @Published private(set) var includePrerelease = UserDefaults.standard.bool(forKey: "checkPrerelease")
     @Published var showingDetails = false
     @Published var showingRoutes = false
+    @Published var showingZoomBar = false
     let network: EmbeddedNetwork
     private var api: RemoteAPI?
     private var credential: DeviceCredential?
@@ -762,6 +764,17 @@ final class RemoteModel: ObservableObject {
         webSession?.updateThemeAccent(webThemeAccent)
     }
 
+    func setPageZoomPercent(_ value: Int, persist: Bool = true) {
+        let clamped = RemotePageZoom.clamped(value)
+        if pageZoomPercent != clamped {
+            pageZoomPercent = clamped
+        }
+        if persist {
+            UserDefaults.standard.set(clamped, forKey: "pageZoomPercent")
+        }
+        webSession?.updatePageZoomPercent(clamped)
+    }
+
     private func acceptThemeAccent(_ status: ComputerStatus?) {
         if computerThemeAccent != status?.themeAccent { computerThemeAccent = status?.themeAccent }
     }
@@ -860,7 +873,7 @@ final class RemoteModel: ObservableObject {
         busy = true
         defer { if generation == revision { busy = false } }
         do {
-            guard let saved = selectedComputer, let session = try await network.webSession(token: saved.token, themeAccent: webThemeAccent) else {
+            guard let saved = selectedComputer, let session = try await network.webSession(token: saved.token, themeAccent: webThemeAccent, pageZoomPercent: pageZoomPercent) else {
                 throw RemoteError.response
             }
             guard generation == revision, !Task.isCancelled else {
@@ -1020,6 +1033,7 @@ final class RemoteModel: ObservableObject {
 
     func adoptWebSession(_ session: RemoteWebSession, cached: Bool = false) {
         session.updateThemeAccent(webThemeAccent)
+        session.updatePageZoomPercent(pageZoomPercent)
         session.onNetworkPreference = { [weak self] mode in self?.network.dataSaverMode = mode }
         loadingOverlayDelay?.cancel()
         loadingOverlayDelay = nil
@@ -1028,6 +1042,7 @@ final class RemoteModel: ObservableObject {
         webReady = false
         webMenuReady = false
         webThemeMode = nil
+        showingZoomBar = false
         reloadingWebRelease = false
         webLoadingStage = WebDownloadProgress.loadingMessage
         webDownload = nil
@@ -1104,14 +1119,19 @@ final class RemoteModel: ObservableObject {
                     guard !Task.isCancelled, let self, self.webSession === session else { return }
                     self.loadingOverlayDelay = nil
                     self.webReady = false
+                    self.showingZoomBar = false
                     self.webMenuReady = self.pendingMenuReady
                 }
             } else {
                 self.webReady = false
+                self.showingZoomBar = false
                 self.webMenuReady = false
             }
         }
-        session.onMenu = { [weak self] in self?.showingDetails = true }
+        session.onMenu = { [weak self] in
+            self?.showingZoomBar = false
+            self?.showingDetails = true
+        }
         session.onReloadRelease = { [weak self, weak session] in
             guard let self, let session, self.webSession === session, !self.reloadingWebRelease else { return }
             self.reloadingWebRelease = true
@@ -1151,6 +1171,7 @@ final class RemoteModel: ObservableObject {
     }
 
     private func failWebLoad(_ error: Error) {
+        showingZoomBar = false
         let recovery = checkedAt != nil
             ? "本次已连到电脑，无需重新扫码。"
             : "可使用已保存的配对重试，无需重新扫码。"
@@ -1430,7 +1451,8 @@ final class RemoteModel: ObservableObject {
         }
         do {
             if let session = try await network.webSession(token: token, endpoint: api.endpoint, fingerprint: pin,
-                release: release, accountEntry: status?.webAccountEntry == true, themeAccent: webThemeAccent) {
+                release: release, accountEntry: status?.webAccountEntry == true, themeAccent: webThemeAccent,
+                pageZoomPercent: pageZoomPercent) {
                 guard generation == revision, !Task.isCancelled else {
                     session.close()
                     if generation == revision { network.closeWeb() }
@@ -1714,6 +1736,7 @@ final class RemoteModel: ObservableObject {
         webReady = false
         webMenuReady = false
         webThemeMode = nil
+        showingZoomBar = false
         reloadingWebRelease = false
         openingCachedWeb = false
         webSession?.close()

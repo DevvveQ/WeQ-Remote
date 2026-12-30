@@ -301,6 +301,7 @@ final class RemoteKeyboardController {
     private var resettingOffset = false
     private(set) var managed = false
     private(set) var currentOverlap: CGFloat = 0
+    private var pageZoom: CGFloat = 1
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -419,11 +420,23 @@ final class RemoteKeyboardController {
         publish(phase: "end", height: next, target: next, durationMs: 0, easing: "")
     }
 
+    func updatePageZoom(_ scale: CGFloat) {
+        let safeScale = max(0.1, scale)
+        guard abs(pageZoom - safeScale) > 0.0001 else { return }
+        pageZoom = safeScale
+        guard managed else { return }
+        let safeBottom = max(0, webView?.safeAreaInsets.bottom ?? 0)
+        if currentOverlap > 0 || safeBottom > 0 {
+            publish(phase: "settle", height: currentOverlap, target: currentOverlap, durationMs: 0, easing: "")
+        }
+    }
+
     private func publish(phase: String, height: CGFloat, target: CGFloat, durationMs: Int, easing: String) {
         guard let view = webView else { return }
-        let safeBottom = max(0, view.safeAreaInsets.bottom)
-        let h = String(format: "%.2f", Double(height))
-        let t = String(format: "%.2f", Double(target))
+        let zoom = max(0.1, pageZoom)
+        let safeBottom = max(0, view.safeAreaInsets.bottom) / zoom
+        let h = String(format: "%.2f", Double(height / zoom))
+        let t = String(format: "%.2f", Double(target / zoom))
         let s = String(format: "%.2f", Double(safeBottom))
         let script = "window.weqRemoteKeyboard={phase:'\(phase)',height:\(h),target:\(t),durationMs:\(durationMs),easing:'\(easing)',safeBottom:\(s)};window.dispatchEvent(new Event('weq-remote-keyboard'));"
         view.evaluateJavaScript(script, completionHandler: nil)
@@ -469,6 +482,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     var onNetworkPreference: ((String) -> Void)?
     private let fingerprint: String?
     private var themeAccent: String
+    private var pageZoomPercent: Int
     private var downloads: [ObjectIdentifier: (WKDownload, URL, UUID?)] = [:]
     private var closed = false
     private var startupTimeout: Task<Void, Never>?
@@ -509,7 +523,8 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
 
     fileprivate func publishWindowLayout(completion: (() -> Void)? = nil) {
         guard !closed else { return }
-        view.evaluateJavaScript("window.weqRemoteWindowLayout=\(windowLayout.json);window.dispatchEvent(new Event('weq-remote-window-layout'));", completionHandler: { _, _ in completion?() })
+        let scaled = windowLayout.scaled(by: RemotePageZoom.scale(for: pageZoomPercent))
+        view.evaluateJavaScript("window.weqRemoteWindowLayout=\(scaled.json);window.dispatchEvent(new Event('weq-remote-window-layout'));", completionHandler: { _, _ in completion?() })
     }
 
     fileprivate func setKeyboardManaged(_ managed: Bool) {
@@ -534,6 +549,18 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         updateDocumentSetting(prefix: Self.themeAccentPrefix, script: Self.themeAccentScript(accent))
     }
 
+    func updatePageZoomPercent(_ percent: Int) {
+        let clamped = RemotePageZoom.clamped(percent)
+        guard !closed, clamped != pageZoomPercent else { return }
+        pageZoomPercent = clamped
+        let zoom = CGFloat(RemotePageZoom.scale(for: clamped))
+        view.pageZoom = zoom
+        keyboard?.updatePageZoom(zoom)
+        if windowLayout.width > 0 && windowLayout.height > 0 {
+            publishWindowLayout()
+        }
+    }
+
     private func updateDocumentSetting(prefix: String, script: String) {
         let content = view.configuration.userContentController
         let scripts = content.userScripts.filter { !$0.source.hasPrefix(prefix) }
@@ -543,17 +570,19 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         view.evaluateJavaScript(script, completionHandler: nil)
     }
 
-    init(configuration: WKWebViewConfiguration, endpoint: URL, startupURL: URL? = nil, fingerprint: String? = nil, networkCost: RemoteNetworkCost = .unknown, businessCache: RemoteBusinessCache? = nil, imageGateway: Int32 = 0, localCache: RemoteLocalCache? = nil, themeAccent: String = "") {
+    init(configuration: WKWebViewConfiguration, endpoint: URL, startupURL: URL? = nil, fingerprint: String? = nil, networkCost: RemoteNetworkCost = .unknown, businessCache: RemoteBusinessCache? = nil, imageGateway: Int32 = 0, localCache: RemoteLocalCache? = nil, themeAccent: String = "", pageZoomPercent: Int = RemotePageZoom.defaultPercent) {
         self.endpoint = endpoint
         self.startupURL = startupURL ?? endpoint
         self.fingerprint = fingerprint
         self.localCache = localCache
         self.themeAccent = themeAccent
+        self.pageZoomPercent = RemotePageZoom.clamped(pageZoomPercent)
         // 网页背景已有 playsinline；iPhone 还需在创建 WebView 前允许页内播放。
         configuration.allowsInlineMediaPlayback = true
         configuration.applicationNameForUserAgent = "WeQRemote"
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         view = RemoteWebView(frame: .zero, configuration: configuration)
+        view.pageZoom = CGFloat(RemotePageZoom.scale(for: self.pageZoomPercent))
         view.isOpaque = false
         view.backgroundColor = .clear
         view.scrollView.backgroundColor = .clear
@@ -608,6 +637,7 @@ final class RemoteWebSession: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.keyboardInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         keyboard = RemoteKeyboardController(webView: view)
+        keyboard?.updatePageZoom(view.pageZoom)
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.connectionHealthScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if let url = Bundle.main.url(forResource: "web-startup-progress", withExtension: "js"),

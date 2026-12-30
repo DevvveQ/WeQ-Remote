@@ -138,11 +138,30 @@ struct RemoteView: View {
                 }
                 if showsNativeMenu { startupMenu }
             }
+            .overlay(alignment: .bottom) {
+                if showsWebPage && model.showingZoomBar {
+                    PageZoomFloatingBar(
+                        percent: model.pageZoomPercent,
+                        accent: accent,
+                        onApply: { value, persist in
+                            model.setPageZoomPercent(value, persist: persist)
+                        },
+                        onDone: {
+                            model.showingZoomBar = false
+                        }
+                    )
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                }
+            }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsWebPage)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.showingZoomBar)
             .background(webBackdrop.ignoresSafeArea())
             .toolbar(model.webReady || model.openingCachedWeb ? .hidden : .automatic, for: .navigationBar)
         }
         .tint(accent)
+        .onChange(of: model.showingDetails) { _, showing in
+            if showing { model.showingZoomBar = false }
+        }
         .sheet(isPresented: $model.showingDetails) { detailsSheet }
         .sheet(isPresented: $model.showingRoutes) {
             NavigationStack {
@@ -204,6 +223,7 @@ struct RemoteView: View {
                         .id(ObjectIdentifier(session))
                 }
                 themeAccentSection
+                pageZoomSection
                 Section("软件更新") {
                     Toggle("检查测试版", isOn: Binding(get: { model.includePrerelease }, set: { model.setPrerelease($0) }))
                         .disabled(model.checkingUpdates)
@@ -491,6 +511,58 @@ struct RemoteView: View {
                     .accessibilityLabel(name)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
+            }
+        }
+    }
+
+    private var pageZoomSection: some View {
+        Section("界面缩放") {
+            if showsWebPage {
+                Button {
+                    model.showingDetails = false
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    model.showingZoomBar = true
+                } label: {
+                    HStack {
+                        Text("调整缩放比例")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(RemotePageZoom.label(for: model.pageZoomPercent))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .accessibilityIdentifier("pageZoomEntry")
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("缩放比例")
+                        Spacer()
+                        Text(RemotePageZoom.label(for: model.pageZoomPercent))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(model.pageZoomPercent) },
+                            set: { model.setPageZoomPercent(Int($0.rounded()), persist: true) }
+                        ),
+                        in: Double(RemotePageZoom.minPercent)...Double(RemotePageZoom.maxPercent),
+                        step: 1
+                    )
+                    .tint(accent)
+                    .accessibilityLabel("界面缩放比例")
+                    if model.pageZoomPercent != RemotePageZoom.defaultPercent {
+                        Button("还原默认（100%）") {
+                            model.setPageZoomPercent(RemotePageZoom.defaultPercent, persist: true)
+                        }
+                        .font(.subheadline)
+                    }
+                }
+                .padding(.vertical, 2)
             }
         }
     }
@@ -1133,5 +1205,137 @@ private struct PressableButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.975 : 1))
             .opacity(configuration.isPressed ? 0.9 : 1)
+    }
+}
+
+private struct PageZoomFloatingBar: View {
+    let percent: Int
+    let accent: Color
+    let onApply: (Int, Bool) -> Void
+    let onDone: () -> Void
+
+    @State private var draftPercent: Int
+    @State private var hasUncommittedDraft = false
+    @State private var pendingApply: Task<Void, Never>?
+    @State private var lastAppliedAt: Date = .distantPast
+
+    init(percent: Int, accent: Color, onApply: @escaping (Int, Bool) -> Void, onDone: @escaping () -> Void) {
+        self.percent = percent
+        self.accent = accent
+        self.onApply = onApply
+        self.onDone = onDone
+        _draftPercent = State(initialValue: RemotePageZoom.clamped(percent))
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text("界面缩放")
+                        .font(.subheadline.weight(.semibold))
+                    Text(RemotePageZoom.label(for: draftPercent))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(accent)
+                        .accessibilityIdentifier("pageZoomValue")
+                }
+                Spacer(minLength: 8)
+                Button("还原") {
+                    commit(RemotePageZoom.defaultPercent)
+                }
+                .font(.subheadline)
+                .disabled(draftPercent == RemotePageZoom.defaultPercent)
+                .accessibilityIdentifier("pageZoomReset")
+                Button("完成") {
+                    commit(draftPercent)
+                    onDone()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(accent)
+                .accessibilityIdentifier("pageZoomDone")
+            }
+            HStack(spacing: 10) {
+                Text("\(RemotePageZoom.minPercent)%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Slider(
+                    value: Binding(
+                        get: { Double(draftPercent) },
+                        set: { value in
+                            let next = RemotePageZoom.clamped(Int(value.rounded()))
+                            guard next != draftPercent else { return }
+                            draftPercent = next
+                            hasUncommittedDraft = true
+                            scheduleThrottledApply(next)
+                        }
+                    ),
+                    in: Double(RemotePageZoom.minPercent)...Double(RemotePageZoom.maxPercent),
+                    step: 1,
+                    onEditingChanged: { editing in
+                        if !editing { commit(draftPercent) }
+                    }
+                )
+                .tint(accent)
+                .accessibilityLabel("界面缩放比例")
+                .accessibilityIdentifier("pageZoomSlider")
+                Text("\(RemotePageZoom.maxPercent)%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 420)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
+        .onChange(of: percent) { _, updated in
+            if pendingApply == nil && !hasUncommittedDraft && updated != draftPercent {
+                draftPercent = RemotePageZoom.clamped(updated)
+            }
+        }
+        .onDisappear {
+            if pendingApply != nil || hasUncommittedDraft {
+                pendingApply?.cancel()
+                pendingApply = nil
+                hasUncommittedDraft = false
+                onApply(draftPercent, true)
+            }
+        }
+    }
+
+    private func scheduleThrottledApply(_ next: Int) {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastAppliedAt)
+        if elapsed >= 0.09 {
+            pendingApply?.cancel()
+            pendingApply = nil
+            lastAppliedAt = now
+            onApply(next, false)
+            return
+        }
+        let delayMs = max(16, Int(((0.09 - elapsed) * 1000).rounded()))
+        pendingApply?.cancel()
+        pendingApply = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return }
+            guard !Task.isCancelled else { return }
+            pendingApply = nil
+            lastAppliedAt = Date()
+            onApply(draftPercent, false)
+        }
+    }
+
+    private func commit(_ value: Int) {
+        let clamped = RemotePageZoom.clamped(value)
+        pendingApply?.cancel()
+        pendingApply = nil
+        draftPercent = clamped
+        hasUncommittedDraft = false
+        lastAppliedAt = Date()
+        onApply(clamped, true)
     }
 }

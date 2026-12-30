@@ -12,6 +12,7 @@ final class WindowInsetsHelper {
     interface KeyboardBridge {
         boolean isManaged();
         default int managedEpoch() { return 0; }
+        default double zoomScale() { return 1.0; }
         void onKeyboard(String phase, double heightCss, double targetCss, double safeBottomCss);
     }
 
@@ -57,7 +58,8 @@ final class WindowInsetsHelper {
                 basePadding.set(base.left, base.top, base.right, base.bottom);
                 boolean managed = bridge.isManaged();
                 int epoch = bridge.managedEpoch();
-                double safeBottomCss = applyBaseInsets ? 0 : (base.bottom / density);
+                double effectiveDensity = density * safeZoomScale(bridge.zoomScale());
+                double safeBottomCss = applyBaseInsets ? 0 : (base.bottom / effectiveDensity);
 
                 if (applyBaseInsets) {
                     int bottom = managed ? base.bottom : (state[0] == 1 ? Math.max(base.bottom, state[1]) : Math.max(base.bottom, ime.bottom));
@@ -75,7 +77,7 @@ final class WindowInsetsHelper {
                 if (state[0] == 0) {
                     state[1] = ime.bottom;
                     if (managed) {
-                        double imeCss = ime.bottom / density;
+                        double imeCss = ime.bottom / effectiveDensity;
                         if (!hasSentSettle[0]
                             || lastEpoch[0] != epoch
                             || Math.abs(imeCss - lastSettle[0]) >= 0.5
@@ -116,8 +118,9 @@ final class WindowInsetsHelper {
                             int bottomInset = root != null
                                 ? root.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()).bottom
                                 : basePadding.bottom;
-                            double safeBottomCss = applyBaseInsets ? 0 : (bottomInset / density);
-                            bridge.onKeyboard("start", state[1] / density, targetIme / density, safeBottomCss);
+                            double effectiveDensity = density * safeZoomScale(bridge.zoomScale());
+                            double safeBottomCss = applyBaseInsets ? 0 : (bottomInset / effectiveDensity);
+                            bridge.onKeyboard("start", state[1] / effectiveDensity, targetIme / effectiveDensity, safeBottomCss);
                         }
                     }
                     return bounds;
@@ -141,8 +144,9 @@ final class WindowInsetsHelper {
                     boolean managed = bridge.isManaged();
                     if (managed) {
                         if (applyBaseInsets) shell.setPadding(base.left, base.top, base.right, base.bottom);
-                        double safeBottomCss = applyBaseInsets ? 0 : (base.bottom / density);
-                        bridge.onKeyboard("progress", currentIme / density, state[2] / density, safeBottomCss);
+                        double effectiveDensity = density * safeZoomScale(bridge.zoomScale());
+                        double safeBottomCss = applyBaseInsets ? 0 : (base.bottom / effectiveDensity);
+                        bridge.onKeyboard("progress", currentIme / effectiveDensity, state[2] / effectiveDensity, safeBottomCss);
                         return consumeIme(insets);
                     }
                     if (applyBaseInsets) {
@@ -165,8 +169,9 @@ final class WindowInsetsHelper {
                         boolean managed = bridge.isManaged();
                         if (managed) {
                             if (applyBaseInsets) shell.setPadding(basePadding.left, basePadding.top, basePadding.right, basePadding.bottom);
-                            double safeBottomCss = applyBaseInsets ? 0 : (bottomInset / density);
-                            double finalImeCss = finalIme / density;
+                            double effectiveDensity = density * safeZoomScale(bridge.zoomScale());
+                            double safeBottomCss = applyBaseInsets ? 0 : (bottomInset / effectiveDensity);
+                            double finalImeCss = finalIme / effectiveDensity;
                             lastSettle[0] = finalImeCss;
                             lastSettle[1] = safeBottomCss;
                             lastEpoch[0] = bridge.managedEpoch();
@@ -182,6 +187,10 @@ final class WindowInsetsHelper {
                 }
             });
             shell.requestApplyInsets();
+        }
+
+        private static double safeZoomScale(double raw) {
+            return Double.isFinite(raw) && raw >= 0.1 ? raw : 1.0;
         }
 
         private static WindowInsets consumeIme(WindowInsets insets) {
